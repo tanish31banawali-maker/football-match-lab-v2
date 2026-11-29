@@ -1,8 +1,7 @@
-import math
 import random
 from collections import Counter
-from dataclasses import dataclass, field
-from typing import List, Dict, Tuple
+from dataclasses import dataclass
+from typing import List, Dict
 
 
 @dataclass
@@ -22,7 +21,6 @@ class Player:
     def effective_rating(self, minute: int) -> float:
         if self.red_card:
             return 0.0
-        # Real-life stamina decay accelerates after minute 60 for low-fitness starters
         fatigue_penalty = 0.0
         if minute > 55 and self.fitness < 92:
             fatigue_penalty = ((minute - 55) / 35.0) * ((95.0 - self.fitness) * 0.45)
@@ -60,7 +58,7 @@ class V7RealMatchSimulator:
         self.home = home
         self.away = away
         self.ctx = ctx
-        self.sims = sims
+        self.sims = max(1, sims)
 
     def _clone_squad(self, squad: List[Player]) -> List[Player]:
         return [
@@ -83,12 +81,10 @@ class V7RealMatchSimulator:
             if not p.red_card:
                 units[p.pos].append(p.effective_rating(minute))
 
-        # Red-card structural hole penalty: missing players hurt DEF/MID shape disproportionately
         def avg(lst, fallback=62.0):
             return sum(lst) / len(lst) if lst else fallback
 
         gk = avg(units["GK"], 65.0)
-        # Missing defenders severely compromises defensive structure
         def_count_penalty = max(0, 4 - len(units["DEF"])) * 4.5
         mid_count_penalty = max(0, 3 - len(units["MID"])) * 3.5
         fwd_count_penalty = max(0, 2 - len(units["FWD"])) * 4.0
@@ -100,15 +96,12 @@ class V7RealMatchSimulator:
         return {"GK": gk, "DEF": defense, "MID": midfield, "FWD": attack}
 
     def _make_substitutions(self, active: List[Player], bench: List[Player], minute: int, score_diff: int):
-        # Realistic substitutions between 58' and 82'
         if minute not in (60, 68, 76, 82) or not bench:
             return
-        # Pick the most tired starter (excluding GK)
         outfield = [p for p in active if p.pos != "GK" and not p.red_card]
         if not outfield:
             return
         tiredest = min(outfield, key=lambda p: p.effective_rating(minute))
-        # Find same-position sub or best available attacker if trailing
         candidates = [b for b in bench if b.pos == tiredest.pos]
         if score_diff < 0 and minute >= 68:
             fwds = [b for b in bench if b.pos in ("FWD", "MID")]
@@ -136,23 +129,20 @@ class V7RealMatchSimulator:
         first_goal_min = None
         goal_events = []
 
-        # Elo baseline multiplier (compressed to avoid mega-favorite over-inflation)
         elo_diff = (self.home.elo - self.away.elo) / 400.0
         h_elo_mult = 10 ** (elo_diff * 0.32)
         a_elo_mult = 10 ** (-elo_diff * 0.32)
 
-        # Rest-day fatigue multiplier
         h_rest_mult = 0.91 if self.home.rest_days <= 3 else (0.96 if self.home.rest_days == 4 else 1.0)
         a_rest_mult = 0.91 if self.away.rest_days <= 3 else (0.96 if self.away.rest_days == 4 else 1.0)
 
-        # Lineup continuity discount (prevents season-average xG illusion when stars are out)
         h_continuity = max(0.68, 1.0 - (self.home.unavailable_starters * 0.085))
         a_continuity = max(0.68, 1.0 - (self.away.unavailable_starters * 0.085))
 
         ref_card_mult = (self.ctx.referee_yellows_pg / 4.2) * (1.18 if self.ctx.importance != "Regular" else 1.0)
         ref_red_mult = (self.ctx.referee_reds_pg / 0.18) * (1.20 if self.ctx.importance != "Regular" else 1.0)
 
-        total_minutes = 95  # Includes stoppage time
+        total_minutes = 95
         for minute in range(1, total_minutes + 1):
             self._make_substitutions(h_active, h_bench, minute, h_goals - a_goals)
             self._make_substitutions(a_active, a_bench, minute, a_goals - h_goals)
@@ -160,12 +150,10 @@ class V7RealMatchSimulator:
             h_u = self._unit_strength(h_active, minute)
             a_u = self._unit_strength(a_active, minute)
 
-            # 1. Simulate Player-Level Yellow & Red Cards
             for side_name, active_players, opp_u, own_u, rest_days in [
                 ("H", h_active, a_u, h_u, self.home.rest_days),
                 ("A", a_active, h_u, a_u, self.away.rest_days),
             ]:
-                # Pressure & fatigue increase foul rate
                 pressure_ratio = max(0.85, (opp_u["FWD"] + opp_u["MID"]) / max(120.0, own_u["DEF"] + own_u["MID"]))
                 fatigue_card_mult = 1.22 if (rest_days <= 3 and minute > 35) else 1.0
                 late_desperation = 1.25 if minute > 75 else 1.0
@@ -173,7 +161,6 @@ class V7RealMatchSimulator:
                 for p in active_players:
                     if p.red_card or p.pos == "GK":
                         continue
-                    # Per-minute yellow probability driven by individual player aggression
                     p_yellow = (p.aggression / 90.0) * ref_card_mult * pressure_ratio * fatigue_card_mult * late_desperation
                     if random.random() < p_yellow:
                         p.yellows += 1
@@ -181,7 +168,6 @@ class V7RealMatchSimulator:
                             h_yellows += 1
                         else:
                             a_yellows += 1
-                        # Second yellow -> Red card
                         if p.yellows >= 2:
                             p.red_card = True
                             if side_name == "H":
@@ -190,7 +176,6 @@ class V7RealMatchSimulator:
                                 a_reds += 1
                             continue
 
-                    # Direct straight red card (rare tactical/reckless foul)
                     p_straight_red = (p.aggression * 0.032 / 90.0) * ref_red_mult * fatigue_card_mult
                     if random.random() < p_straight_red:
                         p.red_card = True
@@ -199,33 +184,27 @@ class V7RealMatchSimulator:
                         else:
                             a_reds += 1
 
-            # 2. Compute Minute-by-Minute Expected Goal Rate (Lambda)
-            # Matchup: Attack + Midfield control vs Opponent Defense + Goalkeeper
             h_matchup = ((h_u["FWD"] * 0.58 + h_u["MID"] * 0.42) / max(55.0, a_u["DEF"] * 0.68 + a_u["GK"] * 0.32)) ** 2.3
             a_matchup = ((a_u["FWD"] * 0.58 + a_u["MID"] * 0.42) / max(55.0, h_u["DEF"] * 0.68 + h_u["GK"] * 0.32)) ** 2.3
 
-            # Man-advantage / red-card impact
             h_men = sum(1 for p in h_active if not p.red_card)
             a_men = sum(1 for p in a_active if not p.red_card)
             h_man_mult = (1.28 ** (11 - a_men)) * (0.64 ** (11 - h_men))
             a_man_mult = (1.28 ** (11 - h_men)) * (0.64 ** (11 - a_men))
 
-            # Game-state dynamics (trailing team pushes forward after 65'; low block frustrates)
             score_diff = h_goals - a_goals
             h_state_mult, a_state_mult = 1.0, 1.0
             if minute >= 65:
                 if score_diff < 0:
-                    h_state_mult *= 1.18  # Trailing home side pushes
-                    a_state_mult *= 1.12  # Counter-attack space opens for away
+                    h_state_mult *= 1.18
+                    a_state_mult *= 1.12
                 elif score_diff > 0:
                     a_state_mult *= 1.18
                     h_state_mult *= 1.12
                 elif score_diff == 0 and self.away.elo - self.home.elo > 150 and self.home.style == "Low block":
-                    # Frustrated favorite against parked bus
                     a_state_mult *= 0.92
                     h_state_mult *= 1.14
 
-            # Stoppage-time urgency bump
             time_mult = 1.22 if minute > 88 else (1.08 if minute > 75 else 1.0)
 
             h_lambda_min = (
@@ -252,7 +231,6 @@ class V7RealMatchSimulator:
                 * time_mult
             )
 
-            # Penalty & Set-Piece Swing
             if random.random() < (0.0014 * (a_u["FWD"] / max(60.0, h_u["DEF"])) * self.ctx.weather_chaos):
                 penalties += 1
                 if random.random() < 0.78:
@@ -320,7 +298,7 @@ class V7RealMatchSimulator:
         print(f" Simulated Expected Goals: {self.home.name} {avg_h_xg:.2f} — {avg_a_xg:.2f} {self.away.name}")
         print(f" Avg Total Yellow Cards:   {avg_yellows:.2f} | Red Card Prob: {pct(red_card_matches):.1f}% | Penalty Prob: {pct(penalty_matches):.1f}%")
 
-        print(f"\n--- 1. CORE 1X2, DOUBLE CHANCE & DRAW NO BET ---")
+        print(f"\n--- 1. CORE 1X2, DOUBLE CHANCE & WIN TO NIL ---")
         markets = [
             (f"{self.home.name} Win (1)", pct(h_wins)),
             ("Draw (X)", pct(draws)),
@@ -369,7 +347,6 @@ class V7RealMatchSimulator:
 
 
 if __name__ == "__main__":
-    # EXAMPLE CALIBRATION: Hamburger SV vs. Bayern Munich (showing real-life adjustments)
     hsv_squad = [
         Player("Daniel Heuer Fernandes", "GK", "Starter", 73, 0.5, 95, 0.04),
         Player("Zakaria El Ouahdi", "DEF", "Starter", 73, 0.0, 94, 0.22),
@@ -428,7 +405,7 @@ if __name__ == "__main__":
         set_piece="Strong",
         rest_days=3,
         squad=bayern_squad,
-        unavailable_starters=3,  # Kane, Musiala, Olise out
+        unavailable_starters=3,
     )
 
     ctx = MatchContext(
