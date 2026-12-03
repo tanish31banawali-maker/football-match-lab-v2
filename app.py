@@ -15,7 +15,7 @@ DB_PATH = os.path.join(APP_DIR, "football_lab_v7_1.db")
 DEFAULT_ICON_URL = "https://img.icons8.com/color/96/football-ball-1.png"
 
 st.set_page_config(
-    page_title="Football Match Lab V7.2",
+    page_title="Football Match Lab · Engine X",
     page_icon="⚽",
     layout="wide",
     initial_sidebar_state="expanded",
@@ -140,169 +140,265 @@ G = np.arange(13)
 LG = np.array([math.lgamma(k + 1) for k in G])
 
 
-def shrink_rate(obs_rate, sample_size, baseline=1.35, k=8.0):
-    w = sample_size / (sample_size + k)
-    return w * obs_rate + (1.0 - w) * baseline
+# ================= ENGINE X (embedded) =================
+EG = 13            # goals 0..10 per team tracked (overflow negligible)
+BLOCKS = 19       # 19 blocks x 5 min = 95 min incl. stoppage
+KMAX = 3          # max goals per team per 5-minute block
+
+DEFAULTS = {
+    "league_total": 2.65,     # average total goals per match in this league
+    "home_share": 0.55,       # home share of goals at a non-neutral venue
+    "xg_weight": 0.60,        # weight on xG vs actual goals when both exist
+    "prior_matches_per_weight": 30.0,  # Elo weight w => Elo prior counts as 30*w matches of evidence
+    "league_avg_elo": 1750.0, # reference for opponent-strength adjustment
+    "opp_elo_beta": 0.0006,   # per Elo point, applied to attack/defence ratings
+    "elo_c": 0.0012,          # per Elo point; 200 Elo ~ 0.6 goal difference
+    "tempo_sigma": 0.10,      # shared match-tempo uncertainty
+    "red_rate": 0.07,         # reds per team per match
+    "red_down": 0.70,         # own scoring multiplier when a man down
+    "red_up": 1.20,           # own scoring multiplier when opponent a man down
+    "chase": 0.08,            # extra scoring when trailing (scaled by game time)
+    "sit": 0.05,              # reduced scoring when leading (scaled by game time)
+    "rest_penalty": 0.97,     # own attack when rest days <= 3
+    "travel_penalty": 0.98,   # away attack when travel >= 1500 km
+    "bad_weather": 0.97,      # both teams, rain/wind/snow
+    "absence_cap": 0.20,      # max total attack or defence loss from absences
+    "draw_adj_rho": 0.0,      # optional Dixon-Coles style low-score tweak (0 = off)
+}
+
+_WG = 0.90 + 0.20 * np.linspace(0, 1, BLOCKS)   # goal rate rises through the match
+_WG /= _WG.mean()
+_WR = 0.60 + 0.80 * np.linspace(0, 1, BLOCKS)   # red-card hazard rises too
+_WR /= _WR.mean()
+
+_ATT_POS = {"FWD", "ST", "ATT", "FORWARD", "LW", "RW"}
+_DEF_POS = {"DEF", "GK", "DEFENDER", "GOALKEEPER", "CB", "LB", "RB"}
+_IMPORTANCE = {"star": 0.05, "starter": 0.025, "rotation": 0.008}
+_MISS_PROB = {"injured": 1.0, "suspended": 1.0, "doubtful": 0.5}
 
 
-def effective_home_advantage(data, user_home_adv, neutral_venue=False):
-    if neutral_venue:
-        return 1.00, "Neutral venue active (1.00x)"
-    h_scope = str(data.get("home", {}).get("sample_scope", "")).lower()
-    a_scope = str(data.get("away", {}).get("sample_scope", "")).lower()
-    if "home matches only" in h_scope and "away matches only" in a_scope:
-        return 1.00, "1.00x (Home/Away split stats already encode venue advantage)"
-    if "home matches only" in h_scope or "away matches only" in a_scope:
-        adj = 1.0 + 0.5 * (user_home_adv - 1.0)
-        return round(adj, 3), f"{adj:.2f}x (Halved because one side uses venue-split stats)"
-    return float(user_home_adv), f"{user_home_adv:.2f}x (Standard venue multiplier)"
+# ---------------- Layer 1: ratings -> expected goals ----------------
+def _team_rates(team, L, p, k_eff):
+    """Posterior attack/defence rates: Elo-implied prior updated by recent stats."""
+    st = team.get("additional_stats") or {}
+    gf, ga = float(team["gf"]), float(team["ga"])
+    xg, xga = st.get("xg"), st.get("xga")
+    wx = p["xg_weight"]
+    att = wx * float(xg) + (1 - wx) * gf if xg else gf
+    dfn = wx * float(xga) + (1 - wx) * ga if xga else ga
+    opp = team.get("avg_opp_elo")
+    if opp:
+        adj = math.exp(p["opp_elo_beta"] * (float(opp) - p["league_avg_elo"]))
+        att *= adj
+        dfn /= adj
+    # Prior from Elo: stronger teams score more and concede less
+    e = math.exp(p["elo_c"] * (float(team["elo"]) - p["league_avg_elo"]))
+    prior_att, prior_def = L * e, L / e
+    n = float(team.get("sample_size") or 8)
+    w = n / (n + k_eff)
+    return w * att + (1 - w) * prior_att, w * dfn + (1 - w) * prior_def
 
 
-def calculate_expected_goals(data, elo_weight=0.35, league_baseline=1.35):
-    h = data["home"]
-    a = data["away"]
+def _absence_mults(team, p):
+    att_loss = def_loss = 0.0
+    for ab in team.get("absences") or []:
+        w = _IMPORTANCE.get(str(ab.get("importance", "starter")).lower(), 0.025)
+        w *= _MISS_PROB.get(str(ab.get("status", "")).lower(), 0.0)
+        pos = str(ab.get("position", "MID")).upper()
+        if pos in _ATT_POS:
+            att_loss += w
+        elif pos in _DEF_POS:
+            def_loss += w
+        else:
+            att_loss += w * 0.5
+            def_loss += w * 0.5
+    cap = p["absence_cap"]
+    return 1.0 - min(att_loss, cap), 1.0 + min(def_loss, cap)
 
-    h_stats = h.get("additional_stats") or {}
-    a_stats = a.get("additional_stats") or {}
 
-    h_gf_raw = float(h["gf"])
-    h_ga_raw = float(h["ga"])
-    a_gf_raw = float(a["gf"])
-    a_ga_raw = float(a["ga"])
+def expected_goals(data, neutral_venue=False, elo_weight=0.35, params=None):
+    p = {**DEFAULTS, **(params or {})}
+    h, a = data["home"], data["away"]
+    T0 = p["league_total"]
+    hs = 0.5 if neutral_venue else p["home_share"]
+    Lh, La, L = T0 * hs, T0 * (1 - hs), T0 / 2.0
 
-    if h_stats.get("xg") is not None:
-        h_gf_raw = 0.60 * h_gf_raw + 0.40 * float(h_stats["xg"])
-    if h_stats.get("xga") is not None:
-        h_ga_raw = 0.60 * h_ga_raw + 0.40 * float(h_stats["xga"])
-    if a_stats.get("xg") is not None:
-        a_gf_raw = 0.60 * a_gf_raw + 0.40 * float(a_stats["xg"])
-    if a_stats.get("xga") is not None:
-        a_ga_raw = 0.60 * a_ga_raw + 0.40 * float(a_stats["xga"])
+    k_eff = p["prior_matches_per_weight"] * float(elo_weight)
+    Ah, Dh = _team_rates(h, L, p, k_eff)
+    Aa, Da = _team_rates(a, L, p, k_eff)
+    lh = Lh * (Ah / L) * (Da / L)
+    la = La * (Aa / L) * (Dh / L)
 
-    if h_stats.get("xg") is not None and h_stats.get("shots") and float(h_stats["shots"]) >= 12:
-        if float(h_stats["xg"]) / float(h_stats["shots"]) < 0.085:
-            h_gf_raw *= 0.96
-    if a_stats.get("xg") is not None and a_stats.get("shots") and float(a_stats["shots"]) >= 12:
-        if float(a_stats["xg"]) / float(a_stats["shots"]) < 0.085:
-            a_gf_raw *= 0.96
-
-    h_gf_s = shrink_rate(h_gf_raw, h.get("sample_size", 6), baseline=league_baseline)
-    h_ga_s = shrink_rate(h_ga_raw, h.get("sample_size", 6), baseline=league_baseline)
-    a_gf_s = shrink_rate(a_gf_raw, a.get("sample_size", 6), baseline=league_baseline)
-    a_ga_s = shrink_rate(a_ga_raw, a.get("sample_size", 6), baseline=league_baseline)
-
-    h_opp_elo = h.get("avg_opp_elo")
-    a_opp_elo = a.get("avg_opp_elo")
-    h_opp_fac = 10.0 ** ((float(h_opp_elo) - 1750.0) / 1100.0) if h_opp_elo is not None else 1.0
-    a_opp_fac = 10.0 ** ((float(a_opp_elo) - 1750.0) / 1100.0) if a_opp_elo is not None else 1.0
-
-    h_att_rel = (h_gf_s * h_opp_fac) / league_baseline
-    h_def_rel = (h_ga_s / h_opp_fac) / league_baseline
-    a_att_rel = (a_gf_s * a_opp_fac) / league_baseline
-    a_def_rel = (a_ga_s / a_opp_fac) / league_baseline
-
-    base_lh = league_baseline * h_att_rel * a_def_rel
-    base_ma = league_baseline * a_att_rel * h_def_rel
-
-    elo_diff = float(h["elo"]) - float(a["elo"])
-    raw_elo_h = 10.0 ** (elo_diff / 1200.0)
-    raw_elo_a = 10.0 ** (-elo_diff / 1200.0)
-
-    lh = base_lh * ((1.0 - elo_weight) + elo_weight * raw_elo_h)
-    ma = base_ma * ((1.0 - elo_weight) + elo_weight * raw_elo_a)
-
-    def attribute_attack_factor(team):
-        r = team.get("attributes") or {}
-        attack = float(r.get("attack", 50))
-        midfield = float(r.get("midfield", 50))
-        form = float(r.get("form", 50))
-        squad = float(r.get("squad_strength", 50))
-        return min(
-            1.12,
-            max(
-                0.88,
-                1.0
-                + (0.40 * (attack - 50) + 0.20 * (midfield - 50) + 0.20 * (form - 50) + 0.20 * (squad - 50))
-                / 1000.0,
-            ),
-        )
-
-    def attribute_defence_factor(team):
-        r = team.get("attributes") or {}
-        defence = float(r.get("defence", 50))
-        goalkeeping = float(r.get("goalkeeping", 50))
-        return min(
-            1.10,
-            max(0.90, 1.0 - (0.65 * (defence - 50) + 0.35 * (goalkeeping - 50)) / 1000.0),
-        )
-
-    lh *= attribute_attack_factor(h) * attribute_defence_factor(a)
-    ma *= attribute_attack_factor(a) * attribute_defence_factor(h)
-
-    h_tac = h.get("tactics") or {}
-    a_tac = a.get("tactics") or {}
-    h_style = str(h_tac.get("style", "")).lower()
-    a_style = str(a_tac.get("style", "")).lower()
-    if "high press" in h_style and any(x in a_style for x in ("counterattack", "direct")):
-        lh *= 1.04
-        ma *= 1.05
-    if "high press" in a_style and any(x in h_style for x in ("counterattack", "direct")):
-        ma *= 1.04
-        lh *= 1.05
-    if str(h_tac.get("set_piece", "")).lower() == "strong":
-        lh *= 1.03
-    if str(a_tac.get("set_piece", "")).lower() == "strong":
-        ma *= 1.03
+    att_h, conc_h = _absence_mults(h, p)
+    att_a, conc_a = _absence_mults(a, p)
+    lh *= att_h * conc_a
+    la *= att_a * conc_h
 
     ctx = data.get("match_context") or {}
-    h_rest = ctx.get("home_rest_days")
-    a_rest = ctx.get("away_rest_days")
-    if h_rest is not None and int(h_rest) <= 3:
-        lh *= 0.96
-        ma *= 1.03
-    if a_rest is not None and int(a_rest) <= 3:
-        ma *= 0.96
-        lh *= 1.03
-    travel_km = ctx.get("away_travel_km")
-    if travel_km is not None and float(travel_km) >= 1500:
-        ma *= 0.96
+    hr, ar = ctx.get("home_rest_days"), ctx.get("away_rest_days")
+    if hr is not None and int(hr) <= 3:
+        lh *= p["rest_penalty"]
+    if ar is not None and int(ar) <= 3:
+        la *= p["rest_penalty"]
+    km = ctx.get("away_travel_km")
+    if km is not None and float(km) >= 1500:
+        la *= p["travel_penalty"]
+    wx = str(ctx.get("weather", "")).lower()
+    if any(k in wx for k in ("rain", "wind", "snow")):
+        lh *= p["bad_weather"]
+        la *= p["bad_weather"]
+    return float(lh), float(la)
 
-    weather = str(ctx.get("weather", "")).lower()
-    if any(w in weather for w in ("rain", "heavy rain", "wind", "snow")):
-        lh *= 0.95
-        ma *= 0.95
 
-    imp_weights = {"star": 0.065, "starter": 0.035, "rotation": 0.012}
-    status_weights = {
-        "injured": 1.0,
-        "suspended": 1.0,
-        "doubtful": 0.45,
-        "unknown": 0.0,
-        "available": 0.0,
+# ---------------- Layer 2: minute-block Markov match chain ----------------
+def _pois_pmf(lam):
+    out = [np.exp(-lam)]
+    for k in range(1, KMAX + 1):
+        out.append(out[-1] * lam / k)
+    return out
+
+
+def _run_chain(base_h, base_a, red_h, red_a, k_h, k_a, p):
+    hg = np.arange(EG)[:, None]
+    ag = np.arange(EG)[None, :]
+    D = hg - ag
+    rs = np.arange(4)
+    h_red = (rs & 1).astype(bool)
+    a_red = ((rs >> 1) & 1).astype(bool)
+    man_h = np.where(h_red, p["red_down"], 1.0) * np.where(a_red, p["red_up"], 1.0)
+    man_a = np.where(a_red, p["red_down"], 1.0) * np.where(h_red, p["red_up"], 1.0)
+    trail_h = np.minimum(np.maximum(-D, 0), 2)
+    lead_h = np.minimum(np.maximum(D, 0), 2)
+
+    P = np.zeros((EG, EG, 4))
+    P[0, 0, 0] = 1.0
+    for b in range(BLOCKS):
+        late = 0.4 + 0.6 * b / (BLOCKS - 1)
+
+        # red cards (independent of score)
+        ph = red_h * _WR[b] / BLOCKS
+        pa = red_a * _WR[b] / BLOCKS
+        moved = P[:, :, [0, 2]] * ph
+        P[:, :, [0, 2]] -= moved
+        P[:, :, [1, 3]] += moved
+        moved = P[:, :, [0, 1]] * pa
+        P[:, :, [0, 1]] -= moved
+        P[:, :, [2, 3]] += moved
+
+        # game-state scoring rates
+        sf_h = 1.0 + p["chase"] * late * trail_h - p["sit"] * late * lead_h
+        sf_a = 1.0 + p["chase"] * late * lead_h - p["sit"] * late * trail_h
+        lam_h = (k_h * base_h * _WG[b] / BLOCKS) * sf_h[:, :, None] * man_h[None, None, :]
+        lam_a = (k_a * base_a * _WG[b] / BLOCKS) * sf_a[:, :, None] * man_a[None, None, :]
+        ph_l, pa_l = _pois_pmf(lam_h), _pois_pmf(lam_a)
+
+        new = np.zeros_like(P)
+        for i in range(KMAX + 1):
+            for j in range(KMAX + 1):
+                c = P * ph_l[i] * pa_l[j]
+                new[i:, j:, :] += c[: EG - i, : EG - j, :]
+        P = new / new.sum()
+
+    return P.sum(axis=2), float(P[:, :, 1:].sum())
+
+
+def _mean_goals(M):
+    return float((M.sum(axis=1) * np.arange(EG)).sum()), float((M.sum(axis=0) * np.arange(EG)).sum())
+
+
+# ---------------- Layer 3: uncertainty mixture + public API ----------------
+def _wpercentile(vals, w, q):
+    idx = np.argsort(vals)
+    cw = np.cumsum(w[idx])
+    cw /= cw[-1]
+    return float(vals[idx][min(np.searchsorted(cw, q), len(vals) - 1)])
+
+
+def _probs_1x2(M):
+    return np.array([np.tril(M, -1).sum(), np.trace(M), np.triu(M, 1).sum()])
+
+
+def predict_engine(data, neutral_venue=False, elo_weight=0.35, unc=0.16, params=None, n_nodes=3):
+    p = {**DEFAULTS, **(params or {})}
+    lh, la = expected_goals(data, neutral_venue, elo_weight, p)
+
+    ctx = data.get("match_context") or {}
+    imp = str(ctx.get("importance") or "Regular").lower()
+    wx = str(ctx.get("weather") or "").lower()
+    red = p["red_rate"] * (1.25 if any(k in imp for k in ("derby", "title", "final", "knockout", "must")) else 1.0)
+    red *= 1.10 if any(k in wx for k in ("rain", "wind", "snow")) else 1.0
+
+    # Calibrate chain so its mean goals equal (lh, la) exactly
+    kh = ka = 1.0
+    for _ in range(5):
+        M0, _r = _run_chain(lh, la, red, red, kh, ka, p)
+        mh, ma = _mean_goals(M0)
+        kh *= lh / mh
+        ka *= la / ma
+
+    # Scenario grid: home strength x away strength x shared tempo
+    x, w = np.polynomial.hermite_e.hermegauss(n_nodes)
+    w = w / w.sum()
+    s_h = np.exp(unc * x - unc ** 2 / 2)
+    s_a = np.exp(unc * x - unc ** 2 / 2)
+    t = np.exp(p["tempo_sigma"] * x - p["tempo_sigma"] ** 2 / 2)
+
+    M_tot = np.zeros((EG, EG))
+    weights, probs, reds = [], [], []
+    for i, fh in enumerate(s_h):
+        for j, fa in enumerate(s_a):
+            for k, ft in enumerate(t):
+                wt = w[i] * w[j] * w[k]
+                Mn, pr = _run_chain(lh * fh * ft, la * fa * ft, red, red, kh, ka, p)
+                M_tot += wt * Mn
+                weights.append(wt)
+                probs.append(_probs_1x2(Mn))
+                reds.append(pr)
+    M_tot /= M_tot.sum()
+
+    rho = p["draw_adj_rho"]
+    if rho:
+        mh, ma = _mean_goals(M_tot)
+        M_tot[0, 0] *= max(1e-4, 1 - mh * ma * rho)
+        M_tot[0, 1] *= max(1e-4, 1 + mh * rho)
+        M_tot[1, 0] *= max(1e-4, 1 + ma * rho)
+        M_tot[1, 1] *= max(1e-4, 1 - rho)
+        M_tot /= M_tot.sum()
+
+    weights, probs, reds = np.array(weights), np.array(probs), np.array(reds)
+    bands = {
+        "home_p20": _wpercentile(probs[:, 0], weights, 0.20),
+        "draw_p20": _wpercentile(probs[:, 1], weights, 0.20),
+        "away_p20": _wpercentile(probs[:, 2], weights, 0.20),
+    }
+    final = _probs_1x2(M_tot)
+    mh, ma = _mean_goals(M_tot)
+    i, j = np.unravel_index(np.argmax(M_tot), M_tot.shape)
+    labels = ["Home win", "Draw", "Away win"]
+    lean = int(np.argmax(final))
+
+    dynamics = {
+        "avg_yellows": 0.0,   # Engine X does not model yellows (they had no effect on goals)
+        "red_card_prob": float(np.sum(weights * reds)),
+        "penalty_prob": 0.0,  # penalties are inside the goal rate; not modelled separately
+        "scripts": {},
+        "sim_mean_home": mh, "sim_mean_away": ma,
+        "target_home": lh, "target_away": la,
+    }
+    return {
+        "matrix": M_tot,
+        "lh": lh, "la": la,
+        "bands": bands,
+        "dynamics": dynamics,
+        "predicted_outcome": labels[lean],
+        "predicted_outcome_prob": float(final[lean]),
+        "most_likely_score": f"{i}-{j}",
+        "most_likely_score_prob": float(M_tot[i, j]),
+        "p1x2": final,
     }
 
-    def calc_absence_effects(absences):
-        att_keep, def_keep = 1.0, 1.0
-        for ab in absences:
-            w = imp_weights.get(str(ab.get("importance", "starter")).lower(), 0.035)
-            w *= status_weights.get(str(ab.get("status", "injured")).lower(), 0.0)
-            pos = str(ab.get("position", "MID")).upper()
-            if pos in ("FWD", "ST", "ATT", "FORWARD", "LW", "RW"):
-                att_keep *= 1.0 - w
-            elif pos in ("DEF", "GK", "DEFENDER", "GOALKEEPER", "CB", "LB", "RB"):
-                def_keep *= 1.0 - w
-            else:
-                att_keep *= 1.0 - w * 0.5
-                def_keep *= 1.0 - w * 0.5
-        return 1.0 - att_keep, 1.0 - def_keep
 
-    h_att_pen, h_def_leak = calc_absence_effects(h.get("absences", []))
-    a_att_pen, a_def_leak = calc_absence_effects(a.get("absences", []))
-
-    lh = lh * max(0.68, 1.0 - h_att_pen) * min(1.32, 1.0 + a_def_leak)
-    ma = ma * max(0.68, 1.0 - a_att_pen) * min(1.32, 1.0 + h_def_leak)
-
-    return round(lh, 3), round(ma, 3)
+# ================= END ENGINE X =================
 
 
 def compute_score_matrix(lh, ma, rho=-0.13, home_adv=1.08, unc=0.16, n=5000, seed=42):
@@ -345,126 +441,6 @@ def compute_score_matrix(lh, ma, rho=-0.13, home_adv=1.08, unc=0.16, n=5000, see
         "away_std": float(np.std(p_away_draws)),
     }
     return M.mean(axis=0), draw_stats
-
-
-def simulate_v7_2(data, home_adv=1.08, neutral_venue=False, elo_weight=0.35, sims=5000, seed=42, unc=0.16):
-    """
-    Minute-by-minute simulation, CALIBRATED so its average goals equal the
-    model's expected goals. Red cards, chasing, penalties etc. change the
-    shape of results, not the average. Includes per-match strength uncertainty.
-    """
-    h, a = data["home"], data["away"]
-    ctx = data.get("match_context") or {}
-    eff_adv, _ = effective_home_advantage(data, home_adv, neutral_venue)
-    lh_base, ma_base = calculate_expected_goals(data, elo_weight=elo_weight)
-    target_h = lh_base * eff_adv
-    target_a = ma_base
-
-    S = int(sims)
-    imp_txt = str(ctx.get("importance") or "Regular").lower()
-    high_stakes = any(k in imp_txt for k in ("derby", "title", "final", "knockout", "must-win"))
-    weather_txt = str(ctx.get("weather") or "").lower()
-    weather_chaos = 1.14 if any(k in weather_txt for k in ("rain", "heavy rain", "wind", "snow")) else 1.0
-    h_rest = int(ctx.get("home_rest_days") or 7)
-    a_rest = int(ctx.get("away_rest_days") or 7)
-
-    h_tac, a_tac = (h.get("tactics") or {}), (a.get("tactics") or {})
-    h_style, a_style = str(h_tac.get("style") or "").lower(), str(a_tac.get("style") or "").lower()
-    h_press, a_press = str(h_tac.get("pressing") or "").lower(), str(a_tac.get("pressing") or "").lower()
-    h_bench = 1.03 if len(h.get("squad") or []) >= 15 else 1.0
-    a_bench = 1.03 if len(a.get("squad") or []) >= 15 else 1.0
-
-    yellow_pm = ((2.4 if high_stakes else 2.2) * weather_chaos) / 95.0
-    red_pm = ((0.09 if high_stakes else 0.07) * weather_chaos) / 95.0
-    pen_pm = (0.10 * weather_chaos) / 95.0
-    pen_conv = 0.77
-
-    def run(n, k_h, k_a, seed_):
-        rng = np.random.default_rng(int(seed_))
-        u_h = np.exp(rng.normal(-(unc ** 2) / 2.0, unc, n))
-        u_a = np.exp(rng.normal(-(unc ** 2) / 2.0, unc, n))
-        hg = np.zeros(n, dtype=int)
-        ag = np.zeros(n, dtype=int)
-        h_red = np.zeros(n, dtype=bool)
-        a_red = np.zeros(n, dtype=bool)
-        yellows = np.zeros(n, dtype=int)
-        reds = np.zeros(n, dtype=int)
-        pens = np.zeros(n, dtype=int)
-
-        for minute in range(1, 96):
-            h_fat = 1.20 if (h_rest <= 3 and minute > 40) else 1.0
-            a_fat = 1.20 if (a_rest <= 3 and minute > 40) else 1.0
-            late = 1.22 if minute > 75 else 1.0
-
-            yellows += (rng.random(n) < yellow_pm * h_fat * late * (1.12 if "high" in h_press else 1.0)).astype(int)
-            yellows += (rng.random(n) < yellow_pm * a_fat * late * (1.12 if "high" in a_press else 1.0)).astype(int)
-
-            r_h = (~h_red) & (rng.random(n) < red_pm * h_fat * late)
-            r_a = (~a_red) & (rng.random(n) < red_pm * a_fat * late)
-            h_red |= r_h
-            a_red |= r_a
-            reds += r_h.astype(int) + r_a.astype(int)
-
-            h_man = np.where(a_red, 1.24, 1.0) * np.where(h_red, 0.66, 1.0)
-            a_man = np.where(h_red, 1.24, 1.0) * np.where(a_red, 0.66, 1.0)
-
-            sub_h = h_bench if minute >= 62 else 1.0
-            sub_a = a_bench if minute >= 62 else 1.0
-
-            h_chase = np.where((minute >= 75) & (hg < ag), 1.15, 1.0)
-            a_chase = np.where((minute >= 75) & (ag < hg), 1.15, 1.0)
-            block_on_a = 0.91 if (minute >= 65 and "low block" in h_style) else 1.0
-            block_on_h = 0.91 if (minute >= 65 and "low block" in a_style) else 1.0
-            block_a = np.where(hg == ag, block_on_a, 1.0)
-            block_h = np.where(hg == ag, block_on_h, 1.0)
-
-            time_m = 1.18 if minute > 88 else (1.06 if minute > 75 else 1.0)
-
-            lam_h = (k_h * target_h / 95.0) * u_h * h_man * sub_h * h_chase * block_h * time_m
-            lam_a = (k_a * target_a / 95.0) * u_a * a_man * sub_a * a_chase * block_a * time_m
-
-            pen_h = rng.random(n) < pen_pm
-            pen_a = rng.random(n) < pen_pm
-            pens += pen_h.astype(int) + pen_a.astype(int)
-            hg += (pen_h & (rng.random(n) < pen_conv)).astype(int)
-            ag += (pen_a & (rng.random(n) < pen_conv)).astype(int)
-            hg += ((~pen_h) & (rng.random(n) < np.clip(lam_h, 0.0, 0.25))).astype(int)
-            ag += ((~pen_a) & (rng.random(n) < np.clip(lam_a, 0.0, 0.25))).astype(int)
-
-        return hg, ag, reds, yellows, pens
-
-    k_h = k_a = 1.0
-    n_cal = min(S, 4000)
-    for _ in range(3):
-        hg_c, ag_c, *_ = run(n_cal, k_h, k_a, seed)
-        k_h *= target_h / max(float(hg_c.mean()), 1e-6)
-        k_a *= target_a / max(float(ag_c.mean()), 1e-6)
-
-    hg, ag, reds, yellows, pens = run(S, k_h, k_a, seed + 1)
-
-    n = len(G)
-    counts = np.zeros((n, n), dtype=float)
-    np.add.at(counts, (np.minimum(hg, n - 1), np.minimum(ag, n - 1)), 1.0)
-    M = counts / float(S)
-
-    diff = np.abs(hg - ag)
-    scripts = {
-        "Controlled / Narrow Result (1–2 Goal Margin, No Red)": float(np.mean((diff >= 1) & (diff <= 2) & (reds == 0)) * 100.0),
-        "Tight / Low-Scoring Draw (0-0 or 1-1)": float(np.mean((hg == ag) & ((hg + ag) <= 2)) * 100.0),
-        "Red Card / Penalty Chaos": float(np.mean((reds + pens) > 0) * 100.0),
-        "High-Scoring Open Game (4+ Goals)": float(np.mean((hg + ag) >= 4) * 100.0),
-    }
-    return {
-        "matrix_v7": M,
-        "avg_yellows": float(np.mean(yellows)),
-        "red_card_prob": float(np.mean(reds > 0)),
-        "penalty_prob": float(np.mean(pens > 0)),
-        "scripts": scripts,
-        "sim_mean_home": float(hg.mean()),
-        "sim_mean_away": float(ag.mean()),
-        "target_home": float(target_h),
-        "target_away": float(target_a),
-    }
 
 
 def extract_markets(M, draw_stats=None):
@@ -773,12 +749,12 @@ def evaluate_betting_decisions(data, res, draw_stats=None):
     if data["home"].get("avg_opp_elo") is None or data["away"].get("avg_opp_elo") is None:
         warnings.append("Average Opponent Elo not supplied for one or both teams — schedule strength unadjusted.")
 
-    edge_pp = (best_value["p_mean"] - best_value["mkt_p"]) * 100.0
-    if best_value["ev_conservative"] >= 2.0 and edge_pp <= 15.0:
+    edge_pp = max(abs(c["p_mean"] - c["mkt_p"]) for c in candidates) * 100.0  # worst disagreement on ANY outcome
+    if best_value["ev_conservative"] >= 2.0 and edge_pp <= 8.0:
         verdict = f"VALUE LEAN: {best_value['label']} @ {best_value['odds']:.2f} (Conservative EV: {best_value['ev_conservative']:+.1f}%)"
         is_no_bet = False
-    elif edge_pp > 15.0:
-        verdict = "NO BET — Extreme Model-vs-Market Divergence (>15 pp); verify Elo, lineup & venue inputs first."
+    elif edge_pp > 8.0:
+        verdict = "NO BET — Large Model-vs-Market Divergence (>8 pp); verify Elo, lineup & venue inputs first."
         is_no_bet = True
     else:
         verdict = "NO BET — Insufficient positive expected value after accounting for rate uncertainty and bookmaker vig."
@@ -796,60 +772,31 @@ def evaluate_betting_decisions(data, res, draw_stats=None):
     }
 
 
-def run_model(payload, neutral_venue, home_adv, rho, elo_weight, unc, simulation_count=5000):
-    """Runs the model and stores results in session. Does NOT write to the database."""
-    eff_adv, adv_note = effective_home_advantage(payload, home_adv, neutral_venue)
-    lh, ma = calculate_expected_goals(payload, elo_weight=elo_weight)
-    M_dc, ds = compute_score_matrix(lh, ma, rho=rho, home_adv=eff_adv, unc=unc, n=simulation_count)
-
-    sim_out = simulate_v7_2(
+def run_model(payload, neutral_venue, league_total, home_share, elo_weight, unc):
+    """Runs Engine X and stores results in session. Does NOT write to the database."""
+    out = predict_engine(
         payload,
-        home_adv=home_adv,
         neutral_venue=neutral_venue,
         elo_weight=elo_weight,
-        sims=min(10000, max(3000, simulation_count)),
         unc=unc,
+        params={"league_total": league_total, "home_share": home_share},
     )
-
-    # Blend Dixon-Coles (60%) with calibrated simulation (40%)
-    M_blend = 0.60 * M_dc + 0.40 * sim_out["matrix_v7"]
-    M_blend /= M_blend.sum()
-
-    # Uncertainty bands: take the spread seen in the DC model and apply it to the blended mean,
-    # so the lower bound and the mean come from the same model.
-    dc_h = float(np.tril(M_dc, -1).sum())
-    dc_d = float(np.trace(M_dc))
-    dc_a = float(np.triu(M_dc, 1).sum())
-    gaps = {
-        "home": max(0.0, dc_h - ds["home_p20"]),
-        "draw": max(0.0, dc_d - ds["draw_p20"]),
-        "away": max(0.0, dc_a - ds["away_p20"]),
-    }
-
-    res = extract_markets(M_blend)
-    res["draw_stats"] = {
-        "home_p20": max(0.0, res["p_home"] - gaps["home"]),
-        "draw_p20": max(0.0, res["p_draw"] - gaps["draw"]),
-        "away_p20": max(0.0, res["p_away"] - gaps["away"]),
-    }
-    res["lh_base"] = lh
-    res["ma_base"] = ma
-    res["effective_home_adv"] = eff_adv
-    res["adv_note"] = adv_note
-    res["v7"] = sim_out
+    res = extract_markets(out["matrix"])
+    res["draw_stats"] = out["bands"]
+    res["lh_base"], res["ma_base"] = out["lh"], out["la"]
+    res["effective_home_adv"] = 1.0
+    hs = 0.5 if neutral_venue else home_share
+    res["adv_note"] = f"Engine X: home side gets {hs:.0%} of {league_total:.2f} league-average goals"
+    res["engine"] = out
     res["meta"] = {
-        "model_version": "V7.2 Manual",
-        "effective_home_adv": eff_adv,
-        "rho": rho,
+        "model_version": "Engine X",
+        "league_total": league_total,
+        "home_share": hs,
         "elo_weight": elo_weight,
         "uncertainty": unc,
-        "simulation_count": simulation_count,
-        "v7_scripts": sim_out["scripts"],
-        "avg_yellows": sim_out["avg_yellows"],
-        "red_card_prob": sim_out["red_card_prob"],
-        "penalty_prob": sim_out["penalty_prob"],
+        "bands": out["bands"],
+        "red_card_prob": out["dynamics"]["red_card_prob"],
     }
-
     st.session_state["match_v71"] = payload
     st.session_state["res_v71"] = res
     st.session_state["saved_v71"] = False
@@ -949,22 +896,16 @@ def import_history_csv(df):
 # ---------------- Sidebar Controls ----------------
 with st.sidebar:
     st.image(DEFAULT_ICON_URL, width=64)
-    st.title("Match Lab V7.2")
+    st.title("Match Lab · Engine X")
 
     st.subheader("Model Calibration")
     neutral_venue = st.checkbox("Neutral Venue (Disable Home Advantage)", value=False)
-    home_adv_val = (
-        1.00 if neutral_venue else st.slider("Home Advantage Multiplier", 1.00, 1.25, 1.08, 0.01)
+    league_total = st.slider("League avg total goals / match", 2.0, 3.4, 2.65, 0.05)
+    home_share = st.slider(
+        "Home share of goals", 0.50, 0.62, 0.55, 0.01, disabled=neutral_venue
     )
-    dixon_coles_rho = st.slider("Dixon-Coles Rho (Draw Tuning)", -0.25, 0.00, -0.13, 0.01)
-    elo_blend = st.slider("Elo Weight (Prevents Double-Counting)", 0.0, 1.0, 0.35, 0.05)
+    elo_blend = st.slider("Elo prior strength (0.35 ≈ 10 matches of evidence)", 0.0, 1.0, 0.35, 0.05)
     uncertainty_val = st.slider("Rate Uncertainty (Sigma)", 0.05, 0.35, 0.16, 0.01)
-    simulation_count = st.selectbox(
-        "Monte Carlo Integration Draws",
-        options=[5000, 10000, 25000, 50000],
-        index=1,
-        format_func=lambda value: f"{value:,} draws",
-    )
 
     st.subheader("Bankroll & Staking")
     bankroll = st.number_input("Bankroll (₹)", min_value=0, max_value=10000000, value=1000, step=100)
@@ -973,7 +914,7 @@ with st.sidebar:
     st.caption("Staking uses the conservative (lower-bound) probability. Only stake money you can afford to lose.")
 
 # ---------------- Main UI & Tabs ----------------
-st.title("⚽ Football Match Lab V7.2")
+st.title("⚽ Football Match Lab · Engine X")
 st.caption("Manual workflow • Calibrated real-life simulation • EV, Kelly staking & Calibration tracking")
 
 tabs = st.tabs(
@@ -1306,11 +1247,7 @@ with tabs[0]:
                     run_model(
                         valid_obj,
                         neutral_venue,
-                        home_adv_val,
-                        dixon_coles_rho,
-                        elo_blend,
-                        uncertainty_val,
-                        simulation_count=simulation_count,
+                        league_total, home_share, elo_blend, uncertainty_val,
                     )
                 st.success(
                     f"✅ Done: **{valid_obj['home']['name']} vs {valid_obj['away']['name']}**. "
@@ -1319,7 +1256,7 @@ with tabs[0]:
 
 # ---------------- TAB 2: PREDICTION ----------------
 with tabs[1]:
-    st.subheader("Dixon-Coles + Calibrated Minute-by-Minute Simulation")
+    st.subheader("Engine X: Elo-prior ratings + Markov match chain")
     data = st.session_state.get("match_v71")
     res = st.session_state.get("res_v71")
 
@@ -1334,15 +1271,11 @@ with tabs[1]:
                 res = run_model(
                     data,
                     neutral_venue,
-                    home_adv_val,
-                    dixon_coles_rho,
-                    elo_blend,
-                    uncertainty_val,
-                    simulation_count=simulation_count,
+                    league_total, home_share, elo_blend, uncertainty_val,
                 )
         saved = st.session_state.get("saved_v71", False)
         if b2.button("💾 Save prediction to history", disabled=saved):
-            new_id = save_prediction(data, res, "Manual V7.2", neutral_venue)
+            new_id = save_prediction(data, res, "Manual Engine X", neutral_venue)
             st.session_state["saved_v71"] = True
             st.success(f"Saved as #{new_id}.")
             saved = True
@@ -1352,7 +1285,7 @@ with tabs[1]:
         c1, c2, c3, c4 = st.columns(4)
         c1.metric(f"{h_name} Elo", f"{data['home']['elo']}")
         c2.metric(f"{a_name} Elo", f"{data['away']['elo']}")
-        c3.metric("Effective Venue Factor", f"{res.get('effective_home_adv', home_adv_val):.2f}x")
+        c3.metric("Expected goals (H–A)", f"{res['lh_base']:.2f} – {res['ma_base']:.2f}")
         c4.metric(
             "Absences Logged",
             f"{len(data['home'].get('absences', []))} H / {len(data['away'].get('absences', []))} A",
@@ -1383,23 +1316,24 @@ with tabs[1]:
         )
         st.caption(f"0–0 Goalless Draw Probability: **{float(res['matrix'][0, 0]):.1%}**")
 
-        v7 = res.get("v7")
-        if v7:
+        eng = res.get("engine")
+        if eng:
             st.divider()
-            st.markdown("### Real-Life Match Dynamics & Scripts")
+            st.markdown("### Engine X Prediction")
+            name_map = {"Home win": f"{h_name} win", "Draw": "Draw", "Away win": f"{a_name} win"}
             k1, k2, k3 = st.columns(3)
-            k1.metric("Avg Yellow Cards", f"{v7['avg_yellows']:.2f}")
-            k2.metric("Any Red Card Prob", f"{v7['red_card_prob']:.1%}")
-            k3.metric("Any Penalty Prob", f"{v7['penalty_prob']:.1%}")
+            k1.metric("Most likely result", name_map[eng["predicted_outcome"]], f"{eng['predicted_outcome_prob']:.1%}")
+            k2.metric("Most likely exact score", eng["most_likely_score"], f"{eng['most_likely_score_prob']:.1%}")
+            k3.metric("Any red card", f"{eng['dynamics']['red_card_prob']:.1%}")
+            dy = eng["dynamics"]
             st.caption(
-                f"Calibration check — sim mean goals {v7['sim_mean_home']:.2f}–{v7['sim_mean_away']:.2f} "
-                f"vs target {v7['target_home']:.2f}–{v7['target_away']:.2f} (should be nearly equal)."
+                f"Calibration check: chain mean goals {dy['sim_mean_home']:.2f}–{dy['sim_mean_away']:.2f} "
+                f"vs rating target {dy['target_home']:.2f}–{dy['target_away']:.2f} (should be equal)."
             )
-
-            script_df = pd.DataFrame(
-                [{"Real-Life Match Script": k, "Probability": f"{v:.1f}%"} for k, v in v7["scripts"].items()]
+            st.caption(
+                "These are probabilities, not guarantees. If the model disagrees with the bookmaker by a lot, "
+                "the bookmaker is usually right — check your inputs."
             )
-            st.dataframe(script_df, hide_index=True, use_container_width=True)
 
         st.markdown("### Most Likely Exact Scorelines")
         st.dataframe(
@@ -1632,7 +1566,7 @@ with tabs[3]:
                     # Paper-trading P&L: flat 1 unit on the highest conservative-EV outcome (EV >= 3%)
                     ev = p_mod * odds_arr - 1.0
                     best = int(np.argmax(ev))
-                    if ev[best] >= 0.03 and (p_mod[best] - p_mkt[best]) <= 0.15:
+                    if ev[best] >= 0.03 and float(np.max(np.abs(p_mod - p_mkt))) <= 0.08:
                         bets_placed += 1
                         profit_units += (odds_arr[best] - 1.0) if best == outcome_idx else -1.0
 
@@ -1643,7 +1577,7 @@ with tabs[3]:
 
             bench_rows = [
                 {
-                    "Model": "V7.2 Manual Real-Life + Dixon-Coles",
+                    "Model": "Engine X (Markov chain)",
                     "Matches": len(mod_brier),
                     "1X2 Brier (Lower=Better)": f"{np.mean(mod_brier):.4f}",
                     "1X2 Log Loss (Lower=Better)": f"{np.mean(mod_ll):.4f}",
