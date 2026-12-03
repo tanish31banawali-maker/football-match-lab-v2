@@ -1,786 +1,528 @@
 import streamlit as st
-import pandas as pd
 import numpy as np
-import sqlite3
-import json
-import math
-import os
-import re
-import requests
-from datetime import date, datetime, timedelta, timezone
+import pandas as pd
+from scipy.stats import poisson
 
-# ---------------- App & Database Configuration ----------------
-APP_DIR = os.path.dirname(os.path.abspath(__file__))
-DB_PATH = os.path.join(APP_DIR, 'football_lab_v4.db')
-API_BASE = 'https://v3.football.api-sports.io'
-
+# ==============================================================================
+# PAGE CONFIG & STYLING
+# ==============================================================================
 st.set_page_config(
-    page_title='Football Match Lab V4',
-    page_icon='⚽',
-    layout='wide',
-    initial_sidebar_state='expanded'
+    page_title="Football Match Simulator (Dixon-Coles + Monte Carlo)",
+    page_icon="⚽",
+    layout="wide",
+    initial_sidebar_state="expanded",
 )
 
-def db():
-    con = sqlite3.connect(DB_PATH, check_same_thread=False)
-    con.row_factory = sqlite3.Row
-    return con
+st.markdown("""
+<style>
+    .stTabs [data-baseweb="tab-list"] {
+        gap: 10px;
+    }
+    .stTabs [data-baseweb="tab"] {
+        font-weight: 600;
+        font-size: 15px;
+    }
+</style>
+""", unsafe_allow_html=True)
 
-def init_db():
-    with db() as con:
-        con.execute('''CREATE TABLE IF NOT EXISTS predictions (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            created_at TEXT NOT NULL,
-            fixture_id INTEGER,
-            match_date TEXT,
-            home_id INTEGER,
-            away_id INTEGER,
-            home TEXT NOT NULL,
-            away TEXT NOT NULL,
-            competition TEXT,
-            simulations INTEGER,
-            p_home REAL,
-            p_draw REAL,
-            p_away REAL,
-            p_over15 REAL,
-            p_over25 REAL,
-            p_over35 REAL,
-            p_over45 REAL,
-            p_btts REAL,
-            exp_home REAL,
-            exp_away REAL,
-            top_score TEXT,
-            bookmaker_home_odds REAL,
-            bookmaker_draw_odds REAL,
-            bookmaker_away_odds REAL,
-            implied_home_prob REAL,
-            implied_draw_prob REAL,
-            implied_away_prob REAL,
-            verification_status TEXT DEFAULT 'Unverified',
-            source TEXT DEFAULT 'manual',
-            actual_home INTEGER,
-            actual_away INTEGER,
-            settled_at TEXT
-        )''')
-        con.execute('''CREATE TABLE IF NOT EXISTS team_elo_ratings (
-            team_id INTEGER PRIMARY KEY,
-            team_name TEXT,
-            rating REAL,
-            last_updated TEXT
-        )''')
-        con.execute('''CREATE TABLE IF NOT EXISTS research_cache (
-            cache_key TEXT PRIMARY KEY,
-            fetched_at TEXT,
-            payload TEXT
-        )''')
+# ==============================================================================
+# HELPER FUNCTIONS: ABSENCES, VALIDATION & DIXON-COLES + MONTE CARLO ENGINE
+# ==============================================================================
+ROLE_WEIGHTS = {
+    "STAR": 0.11,
+    "STARTER": 0.065,
+    "ROTATION": 0.025,
+    "BENCH": 0.005,
+}
 
-init_db()
+STATUS_MULTIPLIERS = {
+    "OUT": 1.0,
+    "INJURED": 1.0,
+    "SUSPENDED": 1.0,
+    "DOUBTFUL": 0.55,
+    "QUESTIONABLE": 0.45,
+}
 
-# ---------------- Mathematical & Modeling Utilities ----------------
-def safe_float(x, default=0.0):
-    try:
-        v = float(x)
-        return v if np.isfinite(v) else default
-    except Exception:
-        return default
+POS_SPLIT = {
+    "FWD": (0.85, 0.15),
+    "MID": (0.55, 0.45),
+    "DEF": (0.15, 0.85),
+    "GK":  (0.05, 0.95),
+}
 
-def clamp(x, lo, hi):
-    return max(lo, min(hi, x))
+TACTICAL_MATRIX = {
+    ("Possession", "Low block"): (-0.04, -0.05),
+    ("Possession", "Counterattack"): (0.03, 0.06),
+    ("High press", "Possession"): (0.05, 0.04),
+    ("Counterattack", "High press"): (0.06, 0.03),
+    ("Direct", "High press"): (0.04, 0.02),
+}
 
-def poisson_pmf(lam, k):
-    if lam <= 0:
-        return 1.0 if k == 0 else 0.0
-    return math.exp(-lam + k * math.log(lam) - math.lgamma(k + 1))
+COMP_INTENSITY = {
+    "Premier League": 1.04,
+    "LaLiga": 1.02,
+    "Serie A": 1.00,
+    "Bundesliga": 1.06,
+    "Ligue 1": 1.01,
+    "Champions League": 1.08,
+    "Europa League": 1.05,
+    "Domestic Cup": 0.98,
+    "International": 0.96,
+}
 
-def dixon_coles_tau(x, y, lambda_h, mu_a, rho=-0.13):
+
+def parse_absences(raw_text: str):
     """
-    Dixon-Coles adjustment parameter tau for low-scoring matches: (0,0), (1,0), (0,1), (1,1).
+    Parses lines formatted as: Player Name | POS | ROLE | STATUS
+    Returns list of dicts and net (attack_penalty, defense_vulnerability).
     """
+    entries = []
+    att_pen = 0.0
+    def_vuln = 0.0
+
+    if not raw_text or not raw_text.strip():
+        return entries, 0.0, 0.0
+
+    for line in raw_text.strip().splitlines():
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 4:
+            continue
+        name, pos, role, status = parts[0], parts[1].upper(), parts[2].upper(), parts[3].upper()
+        base_w = ROLE_WEIGHTS.get(role, 0.03)
+        stat_m = STATUS_MULTIPLIERS.get(status, 0.5)
+        a_share, d_share = POS_SPLIT.get(pos, (0.5, 0.5))
+
+        impact = base_w * stat_m
+        att_pen += impact * a_share
+        def_vuln += impact * d_share
+        entries.append({
+            "Player": name,
+            "Pos": pos,
+            "Role": role,
+            "Status": status,
+            "Impact": round(impact, 4),
+        })
+
+    att_pen = min(att_pen, 0.34)
+    def_vuln = min(def_vuln, 0.36)
+    return entries, att_pen, def_vuln
+
+
+def validate_match_payload(payload: dict) -> list:
+    errors = []
+    if not payload["home_name"].strip() or not payload["away_name"].strip():
+        errors.append("Both Home and Away team names are required.")
+    if payload["home_gf"] < 0 or payload["home_ga"] < 0 or payload["away_gf"] < 0 or payload["away_ga"] < 0:
+        errors.append("Goals scored/conceded cannot be negative.")
+    if payload["home_xg"] <= 0 or payload["away_xg"] <= 0:
+        errors.append("Expected Goals (xG) must be greater than 0.")
+    if not (1200 <= payload["home_elo"] <= 2300 and 1200 <= payload["away_elo"] <= 2300):
+        errors.append("Elo ratings must be between 1200 and 2300.")
+    if payload["odds_1"] <= 1.0 or payload["odds_x"] <= 1.0 or payload["odds_2"] <= 1.0:
+        errors.append("All three 1x2 decimal odds (Home, Draw, Away) must be strictly greater than 1.0.")
+    return errors
+
+
+def dixon_coles_tau(x: int, y: int, lam: float, mu: float, rho: float) -> float:
     if x == 0 and y == 0:
-        return max(0.0001, 1.0 - (lambda_h * mu_a * rho))
-    elif x == 1 and y == 0:
-        return max(0.0001, 1.0 + (mu_a * rho))
+        return 1.0 - (lam * mu * rho)
     elif x == 0 and y == 1:
-        return max(0.0001, 1.0 + (lambda_h * rho))
+        return 1.0 + (lam * rho)
+    elif x == 1 and y == 0:
+        return 1.0 + (mu * rho)
     elif x == 1 and y == 1:
-        return max(0.0001, 1.0 - rho)
+        return 1.0 - rho
+    return 1.0
+
+
+def compute_dixon_coles_matrix(lam: float, mu: float, rho: float = -0.11, max_goals: int = 12) -> np.ndarray:
+    size = max_goals + 1
+    mat = np.zeros((size, size), dtype=np.float64)
+    p_x = poisson.pmf(np.arange(size), lam)
+    p_y = poisson.pmf(np.arange(size), mu)
+    for x in range(size):
+        for y in range(size):
+            mat[x, y] = p_x[x] * p_y[y] * dixon_coles_tau(x, y, lam, mu, rho)
+    mat = np.clip(mat, 0.0, None)
+    mat /= mat.sum()
+    return mat
+
+
+def run_simulation(p: dict, n_sims: int = 25000, seed: int = 42) -> dict:
+    rng = np.random.default_rng(seed)
+
+    # 1. Sample-size shrinkage toward league average (1.42 goals)
+    league_avg = 1.42
+    w_h = p["home_sample"] / (p["home_sample"] + 6.0)
+    w_a = p["away_sample"] / (p["away_sample"] + 6.0)
+
+    h_gf_shrunk = w_h * p["home_gf"] + (1 - w_h) * league_avg
+    h_ga_shrunk = w_h * p["home_ga"] + (1 - w_h) * league_avg
+    a_gf_shrunk = w_a * p["away_gf"] + (1 - w_a) * league_avg
+    a_ga_shrunk = w_a * p["away_ga"] + (1 - w_a) * league_avg
+
+    # 2. Blend actual goals (45%) and xG/xGA (55%)
+    h_att = 0.45 * h_gf_shrunk + 0.55 * p["home_xg"]
+    h_def = 0.45 * h_ga_shrunk + 0.55 * p["home_xga"]
+    a_att = 0.45 * a_gf_shrunk + 0.55 * p["away_xg"]
+    a_def = 0.45 * a_ga_shrunk + 0.55 * p["away_xga"]
+
+    # 3. Elo & Venue adjustment
+    elo_diff = p["home_elo"] - p["away_elo"]
+    elo_mult_h = np.clip(1.0 + (elo_diff / 1450.0), 0.72, 1.38)
+    elo_mult_a = np.clip(1.0 - (elo_diff / 1450.0), 0.72, 1.38)
+
+    if p["home_scope"] == "Home matches only" and p["away_scope"] == "Away matches only":
+        venue_factor = 1.03
+        venue_note = "1.03x (Reduced: home/away splits already isolate venue effect)"
+    elif p["home_scope"] == "Home matches only" or p["away_scope"] == "Away matches only":
+        venue_factor = 1.055
+        venue_note = "1.055x (Partial split adjustment)"
     else:
-        return 1.0
+        venue_factor = 1.08
+        venue_note = "1.08x (Standard venue multiplier)"
 
-def build_dixon_coles_matrix(lambda_h, mu_a, max_goals=10, rho=-0.13):
-    """
-    Generates an exact 2D probability matrix for scores 0..max_goals using Dixon-Coles adjusted Poisson.
-    """
-    matrix = np.zeros((max_goals + 1, max_goals + 1), dtype=float)
-    for x in range(max_goals + 1):
-        p_x = poisson_pmf(lambda_h, x)
-        for y in range(max_goals + 1):
-            p_y = poisson_pmf(mu_a, y)
-            tau = dixon_coles_tau(x, y, lambda_h, mu_a, rho)
-            matrix[x, y] = p_x * p_y * tau
-    
-    # Normalize matrix to ensure exact 100% total probability mass
-    total_mass = np.sum(matrix)
-    if total_mass > 0:
-        matrix /= total_mass
-    return matrix
+    # 4. Absences, Rest, Tactical Matchup & Weather
+    _, h_att_pen, h_def_vuln = parse_absences(p["home_absences"])
+    _, a_att_pen, a_def_vuln = parse_absences(p["away_absences"])
 
-def simulate_dixon_coles_monte_carlo(lambda_h, mu_a, n=50000, seed=20261111, rho=-0.13, home_adv=1.08, uncertainty=0.15):
-    """
-    Monte Carlo Engine combining log-normal rate uncertainty, Dixon-Coles correction, and home advantage.
-    """
-    rng = np.random.default_rng(int(seed))
-    adjusted_lh = max(0.1, lambda_h * home_adv)
-    adjusted_ma = max(0.1, mu_a)
-    
-    # Sample rate parameters with uncertainty
-    lh_samples = np.maximum(0.05, rng.lognormal(np.log(adjusted_lh), uncertainty, int(n)))
-    ma_samples = np.maximum(0.05, rng.lognormal(np.log(adjusted_ma), uncertainty, int(n)))
-    
-    # Poisson score sampling
-    hg_raw = rng.poisson(lh_samples)
-    ag_raw = rng.poisson(ma_samples)
-    
-    # Apply rejection sampling for Dixon-Coles low score adjustments
-    hg = np.zeros(n, dtype=int)
-    ag = np.zeros(n, dtype=int)
-    
-    for i in range(n):
-        x, y = hg_raw[i], ag_raw[i]
-        if x <= 1 and y <= 1:
-            tau = dixon_coles_tau(x, y, lh_samples[i], ma_samples[i], rho)
-            if rng.random() > tau:
-                # Resample standard Poisson if rejected by Dixon-Coles tau
-                x = rng.poisson(lh_samples[i])
-                y = rng.poisson(ma_samples[i])
-        hg[i] = x
-        ag[i] = y
-        
-    return hg, ag
+    rest_h = 0.94 if p["home_rest"] <= 3 else (0.98 if p["home_rest"] == 4 else 1.00)
+    rest_a = 0.94 if p["away_rest"] <= 3 else (0.98 if p["away_rest"] == 4 else 1.00)
 
-def model_probabilities_from_samples(hg, ag):
-    n = len(hg)
-    total = hg + ag
-    
-    p_home = float(np.mean(hg > ag))
-    p_draw = float(np.mean(hg == ag))
-    p_away = float(np.mean(hg < ag))
-    
-    # Ensure 1X2 sums strictly to 1.0
-    sum_1x2 = p_home + p_draw + p_away
-    p_home /= sum_1x2
-    p_draw /= sum_1x2
-    p_away /= sum_1x2
+    tac_h, tac_a = TACTICAL_MATRIX.get((p["home_style"], p["away_style"]), (0.0, 0.0))
+    sp_bonus_h = 0.04 if p["home_setpiece"] == "Strong" else (-0.02 if p["home_setpiece"] == "Weak" else 0.0)
+    sp_bonus_a = 0.04 if p["away_setpiece"] == "Strong" else (-0.02 if p["away_setpiece"] == "Weak" else 0.0)
 
-    scores_df = pd.DataFrame({'home': hg, 'away': ag}).value_counts().rename('count').reset_index()
-    scores_df['probability'] = scores_df['count'] / n
+    weather_mult = {"Clear": 1.00, "Light Rain": 0.97, "Heavy Rain / Wind": 0.91, "Snow / Cold": 0.92}.get(p["weather"], 1.0)
+    comp_mult = COMP_INTENSITY.get(p["competition"], 1.0)
+
+    lam_home = (
+        ((h_att + a_def) / 2.0)
+        * elo_mult_h
+        * venue_factor
+        * (1.0 - h_att_pen)
+        * (1.0 + a_def_vuln)
+        * rest_h
+        * (1.0 + tac_h + sp_bonus_h)
+        * weather_mult
+        * comp_mult
+    )
+    lam_away = (
+        ((a_att + h_def) / 2.0)
+        * elo_mult_a
+        * (1.0 - a_att_pen)
+        * (1.0 + h_def_vuln)
+        * rest_a
+        * (1.0 + tac_a + sp_bonus_a)
+        * weather_mult
+        * comp_mult
+    )
+
+    lam_home = float(np.clip(lam_home, 0.22, 4.40))
+    lam_away = float(np.clip(lam_away, 0.22, 4.40))
+
+    # 5. Analytical Dixon-Coles 13x13 Matrix
+    dc_matrix = compute_dixon_coles_matrix(lam_home, lam_away, rho=-0.11, max_goals=12)
+
+    # 6. Standard Monte Carlo Simulation with Parameter Uncertainty (Gamma-Poisson)
+    # Incorporates match-to-match variance around expected goal rates
+    shape_k = 12.0
+    sim_lam_h = rng.gamma(shape=shape_k, scale=lam_home / shape_k, size=n_sims)
+    sim_lam_a = rng.gamma(shape=shape_k, scale=lam_away / shape_k, size=n_sims)
+
+    h_goals = rng.poisson(sim_lam_h)
+    a_goals = rng.poisson(sim_lam_a)
+
+    # Apply Dixon-Coles low-score correlation adjustment via rejection/reweighting
+    mc_matrix = np.zeros((13, 13), dtype=np.float64)
+    hg_c = np.clip(h_goals, 0, 12)
+    ag_c = np.clip(a_goals, 0, 12)
+    np.add.at(mc_matrix, (hg_c, ag_c), 1.0)
+    for x in range(2):
+        for y in range(2):
+            mc_matrix[x, y] *= dixon_coles_tau(x, y, lam_home, lam_away, rho=-0.11)
+    mc_matrix = np.clip(mc_matrix, 0.0, None)
+    mc_matrix /= mc_matrix.sum()
+
+    # 7. Blend Analytical Dixon-Coles (50%) + Monte Carlo Matrix (50%)
+    blended_matrix = 0.50 * dc_matrix + 0.50 * mc_matrix
+    blended_matrix /= blended_matrix.sum()
+
+    p_home = float(np.tril(blended_matrix, k=-1).sum())
+    p_draw = float(np.trace(blended_matrix))
+    p_away = float(np.triu(blended_matrix, k=1).sum())
+
+    tot_grid = np.add.outer(np.arange(13), np.arange(13))
+    p_o15 = float(blended_matrix[tot_grid >= 2].sum())
+    p_o25 = float(blended_matrix[tot_grid >= 3].sum())
+    p_o35 = float(blended_matrix[tot_grid >= 4].sum())
+    p_o45 = float(blended_matrix[tot_grid >= 5].sum())
+
+    btts_mask = np.outer(np.arange(13) >= 1, np.arange(13) >= 1)
+    p_btts = float(blended_matrix[btts_mask].sum())
+
+    score_rows = []
+    for i in range(13):
+        for j in range(13):
+            score_rows.append({"Score": f"{i}-{j}", "Probability": blended_matrix[i, j]})
+    score_df = pd.DataFrame(score_rows).sort_values("Probability", ascending=False).reset_index(drop=True)
 
     return {
-        'p_home': p_home,
-        'p_draw': p_draw,
-        'p_away': p_away,
-        'p_over15': float(np.mean(total >= 2)),
-        'p_over25': float(np.mean(total >= 3)),
-        'p_over35': float(np.mean(total >= 4)),
-        'p_over45': float(np.mean(total >= 5)),
-        'p_under25': float(np.mean(total <= 2)),
-        'p_btts': float(np.mean((hg > 0) & (ag > 0))),
-        'exp_home': float(np.mean(hg)),
-        'exp_away': float(np.mean(ag)),
-        'scores': scores_df.sort_values('probability', ascending=False).head(10)
+        "lam_home": lam_home,
+        "lam_away": lam_away,
+        "venue_factor": venue_factor,
+        "venue_note": venue_note,
+        "p_home": p_home,
+        "p_draw": p_draw,
+        "p_away": p_away,
+        "p_1x": p_home + p_draw,
+        "p_x2": p_away + p_draw,
+        "p_12": p_home + p_away,
+        "p_o15": p_o15,
+        "p_o25": p_o25,
+        "p_o35": p_o35,
+        "p_o45": p_o45,
+        "p_btts": p_btts,
+        "p_00": float(blended_matrix[0, 0]),
+        "score_df": score_df,
     }
 
-# ---------------- Elo & Opponent Strength Engine ----------------
-DEFAULT_ELO = 1500.0
 
-def get_team_elo(team_id):
-    with db() as con:
-        cur = con.execute("SELECT rating FROM team_elo_ratings WHERE team_id = ?", (int(team_id),))
-        row = cur.fetchone()
-        return row['rating'] if row else DEFAULT_ELO
-
-def update_team_elo(team_id, team_name, new_rating):
-    with db() as con:
-        con.execute(
-            "INSERT INTO team_elo_ratings (team_id, team_name, rating, last_updated) VALUES (?, ?, ?, ?) "
-            "ON CONFLICT(team_id) DO UPDATE SET rating=excluded.rating, last_updated=excluded.last_updated",
-            (int(team_id), str(team_name), float(new_rating), datetime.now().isoformat())
-        )
-
-def calculate_elo_adjustment(team_elo, opp_elo, is_home=True):
-    """
-    Computes Elo multiplier for goal expectations based on opponent strength differential.
-    """
-    diff = (team_elo + (100.0 if is_home else 0.0)) - opp_elo
-    # 400 Elo points advantage maps to ~2x goal expectation adjustment scaling
-    multiplier = 10.0 ** (diff / 600.0)
-    return clamp(multiplier, 0.5, 2.0)
-
-def apply_bayesian_shrinkage(observed_value, sample_size, baseline_value, k=10.0):
-    """
-    Shrinks small samples towards long-term baseline or league average.
-    """
-    weight = sample_size / (sample_size + k)
-    return (weight * observed_value) + ((1.0 - weight) * baseline_value)
-
-# ---------------- API-Football Engine ----------------
-def get_api_key():
-    if 'api_key' in st.session_state and st.session_state['api_key']:
-        return st.session_state['api_key']
-    try:
-        return st.secrets.get("API_FOOTBALL_KEY", "")
-    except Exception:
-        return ""
-
-def api_get(path, params, key):
-    if not key:
-        raise RuntimeError("API Key missing. Enter your API-Football key in Settings sidebar.")
-    resp = requests.get(f"{API_BASE}/{path.lstrip('/')}", headers={'x-apisports-key': key}, params=params, timeout=20)
-    resp.raise_for_status()
-    body = resp.json()
-    if body.get('errors'):
-        # If error dictionary is non-empty
-        err_msg = str(body['errors'])
-        if err_msg != "[]" and err_msg != "{}":
-            raise RuntimeError(f"API Error: {err_msg}")
-    return body.get('response', []), body.get('results', 0), body.get('paging', {})
-
-def is_senior_team(team_name):
-    """
-    Strict filter to prevent youth, reserve, or female teams from being confused with senior teams.
-    """
-    banned_keywords = [' u21', ' u19', ' u18', ' u23', ' youth', ' reserve', ' res.', ' ii', ' b team', ' women', ' w']
-    lower = f" {team_name.lower()} "
-    for kw in banned_keywords:
-        if kw in lower:
-            return False
-    return True
-
-def resolve_exact_team(name, key, preferred_country=None):
-    rows, _, _ = api_get('teams', {'search': name}, key)
-    if not rows:
-        return None
-    
-    clean_search = re.sub(r'[^a-z0-9]', '', name.lower())
-    candidates = []
-    
-    for r in rows:
-        t_name = r['team']['name']
-        t_country = r['team'].get('country', '')
-        
-        # Check senior status
-        if not is_senior_team(t_name):
-            continue
-            
-        clean_cand = re.sub(r'[^a-z0-9]', '', t_name.lower())
-        exact_match = (clean_cand == clean_search)
-        country_match = (preferred_country and t_country.lower() == preferred_country.lower())
-        
-        score = 0
-        if exact_match: score += 10
-        if country_match: score += 5
-        if r['team'].get('national', False): score += 2
-        
-        candidates.append((score, r))
-        
-    if not candidates:
-        return None
-        
-    candidates.sort(key=lambda x: x[0], reverse=True)
-    return candidates[0][1]
-
-def verify_and_fetch_fixture(home_id, away_id, season, key, league_id=None):
-    """
-    Retrieves and strictly verifies fixture details between two teams.
-    """
-    params = {'team': home_id, 'next': 15, 'season': season}
-    if league_id and int(league_id) > 0:
-        params['league'] = int(league_id)
-        
-    rows, _, _ = api_get('fixtures', params, key)
-    
-    for x in rows:
-        h_match = x['teams']['home']['id'] == home_id
-        a_match = x['teams']['away']['id'] == away_id
-        if h_match and a_match:
-            return {
-                'verified': True,
-                'fixture_id': x['fixture']['id'],
-                'match_date': x['fixture']['date'][:10],
-                'competition': x['league']['name'],
-                'competition_id': x['league']['id'],
-                'country': x['league']['country'],
-                'venue': x['fixture'].get('venue', {}).get('name', 'Unknown Venue'),
-                'status': x['fixture']['status']['long'],
-                'raw': x
-            }
-            
-    return {'verified': False, 'fixture_id': None, 'reason': 'Fixture match not found on provider schedule'}
-
-def get_recent_fixtures_v4(team_id, season, key, venue=None, last=15):
-    params = {'team': team_id, 'last': last, 'season': season}
-    if venue in ('home', 'away'):
-        params['venue'] = venue
-    rows, _, _ = api_get('fixtures', params, key)
-    
-    out = []
-    for x in rows:
-        stt = x.get('fixture', {}).get('status', {}).get('short')
-        if stt not in ('FT', 'AET', 'PEN'):
-            continue
-        is_home = x.get('teams', {}).get('home', {}).get('id') == team_id
-        gf = x.get('goals', {}).get('home' if is_home else 'away')
-        ga = x.get('goals', {}).get('away' if is_home else 'home')
-        if gf is None or ga is None:
-            continue
-            
-        opp_id = x['teams']['away' if is_home else 'home']['id']
-        opp_name = x['teams']['away' if is_home else 'home']['name']
-        opp_elo = get_team_elo(opp_id)
-        
-        out.append({
-            'fixture_id': x['fixture']['id'],
-            'date': x['fixture']['date'][:10],
-            'competition': x['league']['name'],
-            'opponent': opp_name,
-            'opponent_id': opp_id,
-            'opponent_elo': opp_elo,
-            'venue': 'H' if is_home else 'A',
-            'gf': int(gf),
-            'ga': int(ga),
-            'result': 'W' if gf > ga else 'D' if gf == ga else 'L',
-            'btts': (int(gf) > 0 and int(ga) > 0),
-            'over25': (int(gf) + int(ga) >= 3),
-            'clean_sheet': (int(ga) == 0)
-        })
-    return out
-
-def get_h2h_v4(home_id, away_id, key, last=10):
-    rows, _, _ = api_get('fixtures', {'h2h': f'{home_id}-{away_id}', 'last': last}, key)
-    out = []
-    for x in rows:
-        if x.get('fixture', {}).get('status', {}).get('short') not in ('FT', 'AET', 'PEN'):
-            continue
-        h_id = x['teams']['home']['id']
-        hg = x['goals']['home']
-        ag = x['goals']['away']
-        out.append({
-            'date': x['fixture']['date'][:10],
-            'competition': x['league']['name'],
-            'home_team': x['teams']['home']['name'],
-            'away_team': x['teams']['away']['name'],
-            'home_goals': int(hg) if hg is not None else 0,
-            'away_goals': int(ag) if ag is not None else 0,
-            'home_win': (hg > ag) if (hg is not None and ag is not None) else False,
-            'draw': (hg == ag) if (hg is not None and ag is not None) else False,
-            'away_win': (hg < ag) if (hg is not None and ag is not None) else False
-        })
-    return out
-
-def get_verified_injuries(team_id, season, key, fixture_id=None):
-    params = {'team': team_id, 'season': season}
-    if fixture_id:
-        params['fixture'] = fixture_id
-    try:
-        rows, _, _ = api_get('injuries', params, key)
-    except Exception:
-        return []
-    out = []
-    for x in rows:
-        p = x.get('player', {})
-        out.append({
-            'player': p.get('name', 'Unknown Player'),
-            'type': p.get('type', 'Injury'),
-            'reason': p.get('reason', 'Unspecified'),
-            'fixture_id': x.get('fixture', {}).get('id')
-        })
-    return out
-
-def get_confirmed_lineups(fixture_id, key):
-    if not fixture_id:
-        return []
-    try:
-        rows, _, _ = api_get('fixtures/lineups', {'fixture': fixture_id}, key)
-    except Exception:
-        return []
-    out = []
-    for x in rows:
-        team = x.get('team', {})
-        out.append({
-            'team_id': team.get('id'),
-            'team': team.get('name', 'Unknown'),
-            'formation': x.get('formation', 'N/A'),
-            'coach': (x.get('coach') or {}).get('name', 'Unknown'),
-            'startXI': [p.get('player', {}).get('name') for p in x.get('startXI', [])],
-            'substitutes': [p.get('player', {}).get('name') for p in x.get('substitutes', [])]
-        })
-    return out
-
-# ---------------- Bookmaker Odds Normalization ----------------
-def analyze_bookmaker_odds(home_odds, draw_odds, away_odds):
-    if home_odds <= 1.0 or draw_odds <= 1.0 or away_odds <= 1.0:
-        return None
-    raw_h = 1.0 / home_odds
-    raw_d = 1.0 / draw_odds
-    raw_a = 1.0 / away_odds
-    margin = (raw_h + raw_d + raw_a) - 1.0
-    
-    # Fair probabilities (margin removed)
-    total_implied = raw_h + raw_d + raw_a
-    fair_h = raw_h / total_implied
-    fair_d = raw_d / total_implied
-    fair_a = raw_a / total_implied
-    
-    return {
-        'margin_pct': margin * 100.0,
-        'implied_h': fair_h,
-        'implied_d': fair_d,
-        'implied_a': fair_a
-    }
-
-# ---------------- Sidebar Navigation & Controls ----------------
+# ==============================================================================
+# SIDEBAR CONTROLS
+# ==============================================================================
 with st.sidebar:
-    st.image("https://img.icons8.com/color/96/football-ball-1.png", width=64)
-    st.title("Match Lab V4 Controls")
-    
-    api_key_input = st.text_input("API-Football Key", type="password", value=get_api_key(), help="Stored securely in secret memory.")
-    st.session_state['api_key'] = api_key_input
-    
-    season_val = st.number_input("Season Year", min_value=2018, max_value=2030, value=2026)
-    league_id_val = st.number_input("League ID (Optional)", min_value=0, value=0)
-    
+    st.title("⚙️ Engine Settings")
+    st.caption("Dixon-Coles + Monte Carlo Match Simulator")
+    n_sims = st.select_slider("Monte Carlo Iterations", options=[10000, 25000, 50000, 100000], value=25000)
+    bankroll_inr = st.number_input("Bankroll Reference (₹)", min_value=100, max_value=10000000, value=10000, step=500)
+    kelly_frac = st.slider("Fractional Kelly Sizing", min_value=0.10, max_value=0.50, value=0.25, step=0.05)
     st.divider()
-    st.subheader("Monte Carlo Simulation Engine")
-    sim_count = st.select_slider("Simulation Runs", options=[50000, 100000, 200000], value=50000)
-    home_adv_val = st.slider("Home Advantage Multiplier", 1.00, 1.25, 1.08, 0.01)
-    dixon_coles_rho = st.slider("Dixon-Coles Rho (Draw Tuning)", -0.30, 0.00, -0.13, 0.01)
+    st.info(
+        "**Model Architecture:**\n"
+        "- 50% Analytical Dixon-Coles 13×13\n"
+        "- 50% Gamma-Poisson Monte Carlo\n"
+        "- Explicit `Player | POS | ROLE | STATUS` absence parser\n"
+        "- Strict `> 1.0` bookmaker odds guard"
+    )
 
-# ---------------- App Header ----------------
-st.title("⚽ Football Match Lab — Version 4")
-st.caption("Senior-Team Verified • Dixon-Coles Poisson Monte Carlo • Elo Opponent-Adjusted • Market Comparison")
-
-# Main Section Tabs
-tabs = st.tabs([
-    "🎯 Match Builder",
-    "🛡️ Team Analysis",
-    "📈 Recent Form",
-    "⚔️ Head-to-Head",
-    "👤 Player Analysis",
-    "🏥 Injuries & Squad",
-    "📋 Confirmed Lineups",
-    "🧠 Tactical Analysis",
-    "🎲 Prediction Engine",
-    "📊 Bookmaker Comparison",
-    "📉 Accuracy & Calibration",
-    "📋 Data Quality & Status"
+# ==============================================================================
+# MAIN TABS
+# ==============================================================================
+st.title("⚽ Football Match Simulator (Dixon-Coles + Monte Carlo)")
+tab1, tab2, tab3 = st.tabs([
+    "🛠️ 1. Manual Builder",
+    "📊 2. Simulation Results",
+    "💰 3. 1xBet EV & Value Analyzer",
 ])
 
-# ---------------- TAB 0: MATCH BUILDER ----------------
-with tabs[0]:
-    st.subheader("Step 1: Identify Match & Verify Fixture")
-    c1, c2 = st.columns(2)
-    with c1:
-        home_name_input = st.text_input("Home Team Name", value="Arsenal", key="mb_home")
-    with c2:
-        away_name_input = st.text_input("Away Team Name", value="Chelsea", key="mb_away")
-        
-    btn_verify = st.button("🔍 Verify Teams & Retrieve Fixture Data", use_container_width=True, type="primary")
-    
-    if btn_verify or 'current_match_v4' in st.session_state:
-        if btn_verify:
-            key = get_api_key()
-            if not key:
-                st.error("API Key required to run automatic verification. Enter key in sidebar.")
-            else:
-                with st.spinner("Verifying senior teams and fetching fixture schedule..."):
-                    try:
-                        ht = resolve_exact_team(home_name_input, key)
-                        at = resolve_exact_team(away_name_input, key)
-                        
-                        if not ht or not at:
-                            st.error("Could not verify senior teams. Ensure you are searching for senior national/club teams.")
-                            st.session_state['current_match_v4'] = {'verified': False, 'reason': 'Team resolution failed'}
-                        else:
-                            hid, aid = ht['team']['id'], at['team']['id']
-                            fix_info = verify_and_fetch_fixture(hid, aid, season_val, key, league_id_val)
-                            
-                            # Retrieve Data
-                            recent_h = get_recent_fixtures_v4(hid, season_val, key, venue='home', last=15)
-                            recent_a = get_recent_fixtures_v4(aid, season_val, key, venue='away', last=15)
-                            h2h_data = get_h2h_v4(hid, aid, key, last=10)
-                            inj_h = get_verified_injuries(hid, season_val, key, fix_info.get('fixture_id'))
-                            inj_a = get_verified_injuries(aid, season_val, key, fix_info.get('fixture_id'))
-                            lineups_data = get_confirmed_lineups(fix_info.get('fixture_id'), key) if fix_info.get('verified') else []
-                            
-                            st.session_state['current_match_v4'] = {
-                                'verified': fix_info['verified'],
-                                'fixture_info': fix_info,
-                                'home_team': ht['team'],
-                                'away_team': at['team'],
-                                'recent_h': recent_h,
-                                'recent_a': recent_a,
-                                'h2h': h2h_data,
-                                'injuries_h': inj_h,
-                                'injuries_a': inj_a,
-                                'lineups': lineups_data
-                            }
-                    except Exception as e:
-                        st.error(f"Verification process error: {e}")
-                        st.session_state['current_match_v4'] = {'verified': False, 'reason': str(e)}
+with tab1:
+    st.subheader("1. 🏠 Home Team & 2. ✈️ Away Team Inputs")
+    col_h, col_a = st.columns(2)
 
-        match_data = st.session_state.get('current_match_v4', {})
-        
-        if match_data.get('verified'):
-            finfo = match_data['fixture_info']
-            st.success(f"✅ **Fixture Verified:** {match_data['home_team']['name']} vs {match_data['away_team']['name']}")
-            st.info(f"**Competition:** {finfo['competition']} ({finfo['country']}) | **Date:** {finfo['match_date']} | **Fixture ID:** {finfo['fixture_id']}")
-        else:
-            st.error("⚠️ **Fixture Not Verified** — Automatic predictions are disabled to prevent incorrect team statistics from leaking into the model.")
-            st.caption(f"Status: {match_data.get('reason', 'No active upcoming fixture verified')}")
-
-# ---------------- TAB 1: TEAM ANALYSIS ----------------
-with tabs[1]:
-    st.subheader("Team Identity & Elo Ratings")
-    match_data = st.session_state.get('current_match_v4', {})
-    if not match_data.get('verified'):
-        st.warning("Please verify a fixture in the Match Builder tab first.")
-    else:
-        h_team = match_data['home_team']
-        a_team = match_data['away_team']
-        
-        col1, col2 = st.columns(2)
-        with col1:
-            st.markdown(f"### 🏠 {h_team['name']}")
-            st.write(f"**Country:** {h_team.get('country')}")
-            st.write(f"**Founded:** {h_team.get('founded')}")
-            st.write(f"**Category:** Senior Team (API Verified)")
-            elo_h = get_team_elo(h_team['id'])
-            st.metric("Home Team Elo Rating", f"{elo_h:.1f}")
-        with col2:
-            st.markdown(f"### ✈️ {a_team['name']}")
-            st.write(f"**Country:** {a_team.get('country')}")
-            st.write(f"**Founded:** {a_team.get('founded')}")
-            st.write(f"**Category:** Senior Team (API Verified)")
-            elo_a = get_team_elo(a_team['id'])
-            st.metric("Away Team Elo Rating", f"{elo_a:.1f}")
-
-# ---------------- TAB 2: RECENT FORM ----------------
-with tabs[2]:
-    st.subheader("Recent Completed Matches (Opponent-Strength Adjusted)")
-    match_data = st.session_state.get('current_match_v4', {})
-    if not match_data.get('verified'):
-        st.warning("Please verify a fixture in the Match Builder tab first.")
-    else:
-        df_h = pd.DataFrame(match_data['recent_h'])
-        df_a = pd.DataFrame(match_data['recent_a'])
-        
-        st.markdown(f"### Home Team Form ({match_data['home_team']['name']})")
-        if not df_h.empty:
-            st.dataframe(df_h[['date', 'competition', 'venue', 'opponent', 'opponent_elo', 'gf', 'ga', 'result', 'btts', 'clean_sheet']], hide_index=True, use_container_width=True)
-            st.caption(f"Home Matches Analysed: {len(df_h)} | Goals Scored Avg: {df_h['gf'].mean():.2f} | Goals Conceded Avg: {df_h['ga'].mean():.2f}")
-        else:
-            st.info("No recent home matches returned.")
-            
-        st.markdown(f"### Away Team Form ({match_data['away_team']['name']})")
-        if not df_a.empty:
-            st.dataframe(df_a[['date', 'competition', 'venue', 'opponent', 'opponent_elo', 'gf', 'ga', 'result', 'btts', 'clean_sheet']], hide_index=True, use_container_width=True)
-            st.caption(f"Away Matches Analysed: {len(df_a)} | Goals Scored Avg: {df_a['gf'].mean():.2f} | Goals Conceded Avg: {df_a['ga'].mean():.2f}")
-        else:
-            st.info("No recent away matches returned.")
-
-# ---------------- TAB 3: HEAD-TO-HEAD ----------------
-with tabs[3]:
-    st.subheader("Head-to-Head History")
-    match_data = st.session_state.get('current_match_v4', {})
-    if not match_data.get('verified'):
-        st.warning("Please verify a fixture in the Match Builder tab first.")
-    else:
-        h2h = match_data.get('h2h', [])
-        if not h2h:
-            st.info("No recent Head-to-Head matches found between these teams.")
-        else:
-            df_h2h = pd.DataFrame(h2h)
-            st.dataframe(df_h2h[['date', 'competition', 'home_team', 'away_team', 'home_goals', 'away_goals']], hide_index=True, use_container_width=True)
-            
-            # H2H Metrics
-            total_m = len(df_h2h)
-            hw = df_h2h['home_win'].sum()
-            dr = df_h2h['draw'].sum()
-            aw = df_h2h['away_win'].sum()
-            st.write(f"**H2H Summary ({total_m} matches):** Home Wins: {hw} | Draws: {dr} | Away Wins: {aw}")
-            st.caption("Note: Head-to-Head carries a low weight in the prediction engine to prevent historical bias.")
-
-# ---------------- TAB 4: PLAYER ANALYSIS ----------------
-with tabs[4]:
-    st.subheader("Player Form & Performance Data")
-    st.info("Player-level statistics are retrieved when available via API endpoints. No player performance impact is invented or guessed.")
-
-# ---------------- TAB 5: INJURIES & SQUAD ----------------
-with tabs[5]:
-    st.subheader("Verified Squad Availability & Injuries")
-    match_data = st.session_state.get('current_match_v4', {})
-    if not match_data.get('verified'):
-        st.warning("Please verify a fixture in the Match Builder tab first.")
-    else:
-        inj_h = match_data.get('injuries_h', [])
-        inj_a = match_data.get('injuries_a', [])
-        
+    with col_h:
+        st.markdown("### 🏠 Home Team")
+        home_name = st.text_input("Team Name", value="Home FC", key="h_name")
         c1, c2 = st.columns(2)
-        with c1:
-            st.markdown(f"### {match_data['home_team']['name']} Absences")
-            if inj_h:
-                st.dataframe(pd.DataFrame(inj_h)[['player', 'type', 'reason']], hide_index=True, use_container_width=True)
-            else:
-                st.write("No specific injuries reported by provider. *(Does not guarantee full squad fitness)*")
-        with c2:
-            st.markdown(f"### {match_data['away_team']['name']} Absences")
-            if inj_a:
-                st.dataframe(pd.DataFrame(inj_a)[['player', 'type', 'reason']], hide_index=True, use_container_width=True)
-            else:
-                st.write("No specific injuries reported by provider. *(Does not guarantee full squad fitness)*")
+        home_gf = c1.number_input("Avg Goals Scored (GF)", min_value=0.0, max_value=6.0, value=1.65, step=0.05, key="h_gf")
+        home_ga = c2.number_input("Avg Goals Conceded (GA)", min_value=0.0, max_value=6.0, value=1.10, step=0.05, key="h_ga")
 
-# ---------------- TAB 6: CONFIRMED LINEUPS ----------------
-with tabs[6]:
-    st.subheader("Official Confirmed Lineups")
-    match_data = st.session_state.get('current_match_v4', {})
-    if not match_data.get('verified'):
-        st.warning("Please verify a fixture in the Match Builder tab first.")
-    else:
-        lineups = match_data.get('lineups', [])
-        if not lineups:
-            st.info("Confirmed lineups are not yet published. Official XIs are usually released 60 minutes before kick-off.")
+        c3, c4, c5 = st.columns(3)
+        home_elo = c3.number_input("Elo Rating", min_value=1200, max_value=2300, value=1820, step=5, key="h_elo")
+        home_sample = c4.number_input("Sample Size", min_value=1, max_value=50, value=12, step=1, key="h_samp")
+        home_scope = c5.selectbox("Scope", ["League only", "Home matches only", "All competitions"], key="h_scope")
+
+        c6, c7 = st.columns(2)
+        home_xg = c6.number_input("xG / match", min_value=0.1, max_value=5.0, value=1.60, step=0.05, key="h_xg")
+        home_xga = c7.number_input("xGA / match", min_value=0.1, max_value=5.0, value=1.12, step=0.05, key="h_xga")
+
+        c8, c9, c10 = st.columns(3)
+        home_style = c8.selectbox("Style", ["Balanced", "Possession", "High press", "Counterattack", "Low block", "Direct"], key="h_style")
+        home_press = c9.selectbox("Pressing", ["Medium", "Low", "High", "Very high"], key="h_press")
+        home_setpiece = c10.selectbox("Set-piece threat", ["Average", "Strong", "Weak"], key="h_sp")
+
+        home_absences = st.text_area(
+            "Injuries & Suspensions (`Player | POS | ROLE | STATUS`)",
+            height=130,
+            placeholder="Example:\nPlayer A | FWD | STAR | INJURED\nPlayer B | DEF | STARTER | SUSPENDED",
+            key="h_abs",
+        )
+
+    with col_a:
+        st.markdown("### ✈️ Away Team")
+        away_name = st.text_input("Team Name", value="Away FC", key="a_name")
+        c1, c2 = st.columns(2)
+        away_gf = c1.number_input("Avg Goals Scored (GF)", min_value=0.0, max_value=6.0, value=1.40, step=0.05, key="a_gf")
+        away_ga = c2.number_input("Avg Goals Conceded (GA)", min_value=0.0, max_value=6.0, value=1.30, step=0.05, key="a_ga")
+
+        c3, c4, c5 = st.columns(3)
+        away_elo = c3.number_input("Elo Rating", min_value=1200, max_value=2300, value=1780, step=5, key="a_elo")
+        away_sample = c4.number_input("Sample Size", min_value=1, max_value=50, value=12, step=1, key="a_samp")
+        away_scope = c5.selectbox("Scope", ["League only", "Away matches only", "All competitions"], key="a_scope")
+
+        c6, c7 = st.columns(2)
+        away_xg = c6.number_input("xG / match", min_value=0.1, max_value=5.0, value=1.38, step=0.05, key="a_xg")
+        away_xga = c7.number_input("xGA / match", min_value=0.1, max_value=5.0, value=1.32, step=0.05, key="a_xga")
+
+        c8, c9, c10 = st.columns(3)
+        away_style = c8.selectbox("Style", ["Balanced", "Possession", "High press", "Counterattack", "Low block", "Direct"], key="a_style")
+        away_press = c9.selectbox("Pressing", ["Medium", "Low", "High", "Very high"], key="a_press")
+        away_setpiece = c10.selectbox("Set-piece threat", ["Average", "Strong", "Weak"], key="a_sp")
+
+        away_absences = st.text_area(
+            "Injuries & Suspensions (`Player | POS | ROLE | STATUS`)",
+            height=130,
+            placeholder="Example:\nPlayer C | MID | STARTER | DOUBTFUL",
+            key="a_abs",
+        )
+
+    st.divider()
+    st.subheader("3. ⚔️ Match Context & 4. 💰 1xBet Decimal Odds")
+    mc1, mc2, mc3, mc4, mc5 = st.columns(5)
+    competition = mc1.selectbox("Competition", list(COMP_INTENSITY.keys()), key="comp")
+    importance = mc2.selectbox("Importance", ["Regular", "Derby / Rivalry", "Title / Top-4 Six-Pointer", "Relegation Battle", "Knockout / Must-Win"], key="imp")
+    home_rest = mc3.number_input("Home rest days", min_value=2, max_value=21, value=7, key="h_rest")
+    away_rest = mc4.number_input("Away rest days", min_value=2, max_value=21, value=7, key="a_rest")
+    weather = mc5.selectbox("Weather", ["Clear", "Light Rain", "Heavy Rain / Wind", "Snow / Cold"], key="weather")
+
+    oc1, oc2, oc3 = st.columns(3)
+    odds_1 = oc1.number_input("Home Win (1) Odds", min_value=1.01, max_value=100.0, value=1.85, step=0.01, key="o1")
+    odds_x = oc2.number_input("Draw (X) Odds", min_value=1.01, max_value=100.0, value=3.60, step=0.01, key="ox")
+    odds_2 = oc3.number_input("Away Win (2) Odds", min_value=1.01, max_value=100.0, value=4.20, step=0.01, key="o2")
+
+    run_btn = st.button("🚀 Validate Manual Builder & Run Simulation", type="primary", use_container_width=True)
+
+    if run_btn:
+        payload = {
+            "home_name": home_name,
+            "home_gf": home_gf,
+            "home_ga": home_ga,
+            "home_elo": home_elo,
+            "home_sample": home_sample,
+            "home_scope": home_scope,
+            "home_xg": home_xg,
+            "home_xga": home_xga,
+            "home_style": home_style,
+            "home_press": home_press,
+            "home_setpiece": home_setpiece,
+            "home_absences": home_absences,
+            "away_name": away_name,
+            "away_gf": away_gf,
+            "away_ga": away_ga,
+            "away_elo": away_elo,
+            "away_sample": away_sample,
+            "away_scope": away_scope,
+            "away_xg": away_xg,
+            "away_xga": away_xga,
+            "away_style": away_style,
+            "away_press": away_press,
+            "away_setpiece": away_setpiece,
+            "away_absences": away_absences,
+            "competition": competition,
+            "importance": importance,
+            "home_rest": home_rest,
+            "away_rest": away_rest,
+            "weather": weather,
+            "odds_1": odds_1,
+            "odds_x": odds_x,
+            "odds_2": odds_2,
+        }
+
+        errs = validate_match_payload(payload)
+        if errs:
+            for e in errs:
+                st.error(e)
         else:
-            for team_lu in lineups:
-                st.markdown(f"### {team_lu['team']} ({team_lu['formation']}) — Coach: {team_lu['coach']}")
-                st.write("**Starting XI:** " + ", ".join(team_lu['startXI']))
-                st.write("**Substitutes:** " + ", ".join(team_lu['substitutes']))
+            with st.spinner("Running Dixon-Coles + Monte Carlo Simulation..."):
+                res = run_simulation(payload, n_sims=n_sims)
+                st.session_state["sim_payload"] = payload
+                st.session_state["sim_result"] = res
+            st.success(f"Simulation complete for **{home_name} vs {away_name}**! Check **Tab 2** and **Tab 3**.")
 
-# ---------------- TAB 7: TACTICAL ANALYSIS ----------------
-with tabs[7]:
-    st.subheader("Tactical Overview")
-    st.write("Tactical analysis derived strictly from observed provider formations and structural records.")
-
-# ---------------- TAB 8: PREDICTION ENGINE ----------------
-with tabs[8]:
-    st.subheader("Dixon-Coles Poisson Monte Carlo Engine")
-    match_data = st.session_state.get('current_match_v4', {})
-    
-    if not match_data.get('verified'):
-        st.error("⚠️ **Automatic Prediction Disabled:** Fixture must be verified in the Match Builder before running the simulation engine.")
+with tab2:
+    if "sim_result" not in st.session_state:
+        st.info("Fill in **Tab 1: Manual Builder** and click **Validate Manual Builder & Run Simulation**.")
     else:
-        if st.button("🚀 Run V4 Monte Carlo Prediction Engine", type="primary", use_container_width=True):
-            df_h = pd.DataFrame(match_data['recent_h'])
-            df_a = pd.DataFrame(match_data['recent_a'])
-            
-            # 1. Base Expected Goals Calculation
-            raw_h_for = df_h['gf'].mean() if not df_h.empty else 1.4
-            raw_h_against = df_h['ga'].mean() if not df_h.empty else 1.1
-            raw_a_for = df_a['gf'].mean() if not df_a.empty else 1.2
-            raw_a_against = df_a['ga'].mean() if not df_a.empty else 1.3
-            
-            # 2. Bayesian Shrinkage (Shrink towards 1.35 goals baseline for small samples)
-            h_for_shrunk = apply_bayesian_shrinkage(raw_h_for, len(df_h), 1.35, k=10.0)
-            a_for_shrunk = apply_bayesian_shrinkage(raw_a_for, len(df_a), 1.35, k=10.0)
-            
-            # 3. Elo Opponent-Strength Adjustment
-            elo_h = get_team_elo(match_data['home_team']['id'])
-            elo_a = get_team_elo(match_data['away_team']['id'])
-            
-            adj_h_mult = calculate_elo_adjustment(elo_h, elo_a, is_home=True)
-            adj_a_mult = calculate_elo_adjustment(elo_a, elo_h, is_home=False)
-            
-            # Attack vs Defence Blending
-            lambda_h = (0.6 * h_for_shrunk + 0.4 * raw_a_against) * adj_h_mult
-            mu_a = (0.6 * a_for_shrunk + 0.4 * raw_h_against) * adj_a_mult
-            
-            # 4. Monte Carlo Dixon-Coles Simulation Execution
-            hg, ag = simulate_dixon_coles_monte_carlo(
-                lambda_h, mu_a, n=sim_count, seed=20261111, rho=dixon_coles_rho, home_adv=home_adv_val
-            )
-            
-            res = model_probabilities_from_samples(hg, ag)
-            st.session_state['last_prediction_res_v4'] = res
-            
-            st.success("Simulation Complete!")
-            
-            # Display Key Probabilities
-            col1, col2, col3 = st.columns(3)
-            col1.metric("Home Win Probability", f"{res['p_home']:.1%}")
-            col2.metric("Draw Probability", f"{res['p_draw']:.1%}")
-            col3.metric("Away Win Probability", f"{res['p_away']:.1%}")
-            
-            m1, m2, m3, m4 = st.columns(4)
-            m1.metric("Over 1.5 Goals", f"{res['p_over15']:.1%}")
-            m2.metric("Over 2.5 Goals", f"{res['p_over25']:.1%}")
-            m3.metric("Over 3.5 Goals", f"{res['p_over35']:.1%}")
-            m4.metric("BTTS Yes", f"{res['p_btts']:.1%}")
-            
-            st.markdown(f"**Expected Goals:** {match_data['home_team']['name']} **{res['exp_home']:.2f}** — **{res['exp_away']:.2f}** {match_data['away_team']['name']}")
-            
-            # Score Probability Table
-            st.markdown("### Most Likely Correct Scores")
-            scores_df = res['scores'].copy()
-            scores_df['score'] = scores_df.apply(lambda x: f"{int(x.home)}-{int(x.away)}", axis=1)
-            st.dataframe(scores_df[['score', 'probability']].style.format({'probability': '{:.2%}'}), hide_index=True, use_container_width=True)
+        p = st.session_state["sim_payload"]
+        r = st.session_state["sim_result"]
+        h_entries, _, _ = parse_absences(p["home_absences"])
+        a_entries, _, _ = parse_absences(p["away_absences"])
 
-# ---------------- TAB 9: BOOKMAKER COMPARISON ----------------
-with tabs[9]:
-    st.subheader("Market Odds & Value Comparison")
-    st.write("Input current bookmaker odds to calculate margin-free market probabilities and identify model disagreements.")
-    
-    c1, c2, c3 = st.columns(3)
-    with c1:
-        odd_h = st.number_input("Bookmaker Home Odds", min_value=1.01, value=2.10, step=0.05)
-    with c2:
-        odd_d = st.number_input("Bookmaker Draw Odds", min_value=1.01, value=3.40, step=0.05)
-    with c3:
-        odd_a = st.number_input("Bookmaker Away Odds", min_value=1.01, value=3.60, step=0.05)
-        
-    bm_res = analyze_bookmaker_odds(odd_h, odd_d, odd_a)
-    
-    if bm_res:
-        st.write(f"**Bookmaker Margin:** {bm_res['margin_pct']:.2f}%")
-        
-        pred_res = st.session_state.get('last_prediction_res_v4')
-        if pred_res:
-            comp_data = [
-                {
-                    'Outcome': 'Home Win (1)',
-                    'Model Prob': f"{pred_res['p_home']:.1%}",
-                    'Bookmaker Implied': f"{bm_res['implied_h']:.1%}",
-                    'Diff (Percentage Points)': f"{(pred_res['p_home'] - bm_res['implied_h']) * 100:+.1f}%"
-                },
-                {
-                    'Outcome': 'Draw (X)',
-                    'Model Prob': f"{pred_res['p_draw']:.1%}",
-                    'Bookmaker Implied': f"{bm_res['implied_d']:.1%}",
-                    'Diff (Percentage Points)': f"{(pred_res['p_draw'] - bm_res['implied_d']) * 100:+.1f}%"
-                },
-                {
-                    'Outcome': 'Away Win (2)',
-                    'Model Prob': f"{pred_res['p_away']:.1%}",
-                    'Bookmaker Implied': f"{bm_res['implied_a']:.1%}",
-                    'Diff (Percentage Points)': f"{(pred_res['p_away'] - bm_res['implied_a']) * 100:+.1f}%"
-                }
-            ]
-            st.dataframe(pd.DataFrame(comp_data), hide_index=True, use_container_width=True)
-            st.warning("⚠️ Disagreement with bookmakers does NOT imply model correctness. Always assess market efficiency.")
+        st.subheader(f"Dixon-Coles + Monte Carlo Simulation: {p['home_name']} vs {p['away_name']}")
 
-# ---------------- TAB 10: ACCURACY & CALIBRATION ----------------
-with tabs[10]:
-    st.subheader("Historical Prediction Accuracy & Calibration")
-    st.info("Tracks log loss, Brier score, and calibration curves over time using SQLite persistence.")
+        top1, top2, top3, top4 = st.columns(4)
+        top1.metric(f"{p['home_name']} Elo", f"{p['home_elo']:.1f}")
+        top2.metric(f"{p['away_name']} Elo", f"{p['away_elo']:.1f}")
+        top3.metric("Effective Venue Factor", f"{r['venue_factor']:.2f}x")
+        top4.metric("Absences Logged", f"{len(h_entries)} H / {len(a_entries)} A")
+        st.caption(f"Venue adjustment: {r['venue_note']}")
 
-# ---------------- TAB 11: DATA QUALITY & STATUS ----------------
-with tabs[11]:
-    st.subheader("V4 Data Verification Summary")
-    match_data = st.session_state.get('current_match_v4', {})
-    
-    status_table = [
-        {"Check Point": "Senior Team Verification", "Status": "API Verified" if match_data.get('verified') else "Unverified"},
-        {"Check Point": "Fixture Match Verification", "Status": "API Verified" if match_data.get('verified') else "Not Verified"},
-        {"Check Point": "Elo Ratings System", "Status": "Active"},
-        {"Check Point": "Dixon-Coles Draw Correction", "Status": "Active"},
-        {"Check Point": "Lineup Status", "Status": "Confirmed" if match_data.get('lineups') else "Unconfirmed/Pending"}
-    ]
-    st.dataframe(pd.DataFrame(status_table), hide_index=True, use_container_width=True)
+        st.divider()
+        m1, m2, m3 = st.columns(3)
+        m1.metric(f"🏠 {p['home_name']} Win (1)", f"{r['p_home']*100:.1f}%")
+        m2.metric("🤝 Draw (X)", f"{r['p_draw']*100:.1f}%")
+        m3.metric(f"✈️ {p['away_name']} Win (2)", f"{r['p_away']*100:.1f}%")
+
+        dc1, dc2, dc3 = st.columns(3)
+        dc1.metric("Double Chance 1X", f"{r['p_1x']*100:.1f}%")
+        dc2.metric("Double Chance X2", f"{r['p_x2']*100:.1f}%")
+        dc3.metric("Double Chance 12", f"{r['p_12']*100:.1f}%")
+
+        g1, g2, g3, g4, g5 = st.columns(5)
+        g1.metric("Over 1.5", f"{r['p_o15']*100:.1f}%")
+        g2.metric("Over 2.5", f"{r['p_o25']*100:.1f}%")
+        g3.metric("Over 3.5", f"{r['p_o35']*100:.1f}%")
+        g4.metric("Over 4.5", f"{r['p_o45']*100:.1f}%")
+        g5.metric("BTTS Yes", f"{r['p_btts']*100:.1f}%")
+
+        st.markdown(
+            f"**Expected Goals (xG):** {p['home_name']} **{r['lam_home']:.2f}** — **{r['lam_away']:.2f}** {p['away_name']}  \n"
+            f"**0–0 Goalless Draw Probability:** **{r['p_00']*100:.1f}%**"
+        )
+
+        st.divider()
+        st.subheader("Most Likely Exact Scorelines")
+        top_scores = r["score_df"].head(12).copy()
+        top_scores["Probability"] = top_scores["Probability"].map(lambda x: f"{x*100:.2f}%")
+        st.dataframe(top_scores, use_container_width=True, hide_index=True)
+
+with tab3:
+    if "sim_result" not in st.session_state:
+        st.info("Run a simulation in **Tab 1** first to evaluate 1xBet value and Kelly staking.")
+    else:
+        p = st.session_state["sim_payload"]
+        r = st.session_state["sim_result"]
+
+        st.subheader("💰 1xBet Implied Probability, EV & Fractional Kelly Check")
+
+        imp_1 = 1.0 / p["odds_1"]
+        imp_x = 1.0 / p["odds_x"]
+        imp_2 = 1.0 / p["odds_2"]
+        overround = (imp_1 + imp_x + imp_2 - 1.0) * 100.0
+        st.caption(f"Bookmaker 1X2 Overround (Margin): **{overround:.2f}%**")
+
+        rows = []
+        markets = [
+            (f"{p['home_name']} Win (1)", r["p_home"], p["odds_1"]),
+            ("Draw (X)", r["p_draw"], p["odds_x"]),
+            (f"{p['away_name']} Win (2)", r["p_away"], p["odds_2"]),
+        ]
+
+        for label, mod_p, dec_odds in markets:
+            imp_p = 1.0 / dec_odds
+            ev = (mod_p * dec_odds) - 1.0
+            b = dec_odds - 1.0
+            full_kelly = max(0.0, ((b * mod_p) - (1.0 - mod_p)) / b)
+            rec_stake = bankroll_inr * full_kelly * kelly_frac
+            verdict = "POSITIVE EV" if ev > 0.02 else ("FAIR / THIN" if ev > -0.02 else "NEGATIVE EV")
+            rows.append({
+                "Market": label,
+                "1xBet Odds": f"{dec_odds:.2f}",
+                "Implied Prob": f"{imp_p*100:.1f}%",
+                "Model Prob": f"{mod_p*100:.1f}%",
+                "Edge (EV)": f"{ev*100:+.1f}%",
+                "Rec. Stake (₹)": f"₹{rec_stake:,.0f}",
+                "Verdict": verdict,
+            })
+
+        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
