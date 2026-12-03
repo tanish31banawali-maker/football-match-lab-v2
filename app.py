@@ -600,8 +600,8 @@ def parse_pasted_rows(raw_text, columns, required_fields, allowed_values=None):
 
 
 def render_team_attribute_ratings(prefix):
-    st.markdown("#### Team Attribute Ratings (optional)")
-    st.caption("Leave sliders at 50 for neutral/no adjustment. Note: these overlap with Elo/form stats, so use sparingly.")
+    st.markdown("#### Team Attribute Ratings (not used by Engine X)")
+    st.caption("NOT used by Engine X — saved to history only. Changing these does not change the prediction.")
     labels = ["Attack", "Defence", "Midfield", "Goalkeeping", "Form", "Squad Strength"]
     cols = st.columns(3)
     ratings = {}
@@ -915,7 +915,7 @@ with st.sidebar:
 
 # ---------------- Main UI & Tabs ----------------
 st.title("⚽ Football Match Lab · Engine X")
-st.caption("Manual workflow • Calibrated real-life simulation • EV, Kelly staking & Calibration tracking")
+st.caption("Manual workflow • Engine X: Elo-prior ratings + Markov match chain • EV, Kelly staking & calibration tracking")
 
 tabs = st.tabs(
     [
@@ -929,7 +929,7 @@ tabs = st.tabs(
 # ---------------- TAB 1: MANUAL BUILDER ----------------
 with tabs[0]:
     st.subheader("Manual Match Builder")
-    st.caption("Enter team stats, xG/xGA, tactics, rest/weather context, squad/absences, and 1X2 odds directly.")
+    st.caption("Engine X uses: GF/GA, Elo, sample size, opponent Elo, xG/xGA, injuries & suspensions, rest days, travel, weather, match importance and 1X2 odds. Fields marked (not used) are only saved to history.")
 
     team_tabs = st.tabs(["🏠 Home Team", "✈️ Away Team", "⚔️ Match Context", "💰 Odds & Run"])
     team_payload = {}
@@ -1039,7 +1039,7 @@ with tabs[0]:
                     key=f"v71_{side}_opp_elo",
                 )
                 sample_scope = st.selectbox(
-                    f"{label} Statistical Sample Scope",
+                    f"{label} Statistical Sample Scope (info only)",
                     [
                         "All competitions",
                         "League only",
@@ -1053,7 +1053,7 @@ with tabs[0]:
                     key=f"v71_{side}_scope",
                 )
 
-            with st.expander(f"{label}: Expected Goals (xG/xGA) & Shot Quality (optional)", expanded=True):
+            with st.expander(f"{label}: Expected Goals (xG/xGA are used; shot stats are not)", expanded=True):
                 stat_cols = st.columns(4)
                 optional_stats = {}
                 for i, (key, title, maximum, default_val) in enumerate(
@@ -1070,12 +1070,12 @@ with tabs[0]:
                             10.0,
                             float(log_sum["xga"]) if (log_sum and log_sum["xga"] is not None) else None,
                         ),
-                        ("shots", "Shots / match (ACTIVE)", 60.0, None),
-                        ("shots_on_target", "Shots on target / match", 30.0, None),
-                        ("big_chances", "Big chances / match", 30.0, None),
-                        ("big_chances_conceded", "Big chances conceded", 30.0, None),
-                        ("possession", "Possession %", 100.0, None),
-                        ("clean_sheets_pct", "Clean sheets %", 100.0, None),
+                        ("shots", "Shots / match (not used)", 60.0, None),
+                        ("shots_on_target", "Shots on target / match (not used)", 30.0, None),
+                        ("big_chances", "Big chances / match (not used)", 30.0, None),
+                        ("big_chances_conceded", "Big chances conceded (not used)", 30.0, None),
+                        ("possession", "Possession % (not used)", 100.0, None),
+                        ("clean_sheets_pct", "Clean sheets % (not used)", 100.0, None),
                     ]
                 ):
                     optional_stats[key] = stat_cols[i % 4].number_input(
@@ -1087,7 +1087,7 @@ with tabs[0]:
                         key=f"v71_{side}_{key}",
                     )
 
-            with st.expander(f"{label}: Tactics & Formation (ACTIVE matchup & late-game logic)", expanded=False):
+            with st.expander(f"{label}: Tactics & Formation (NOT used by Engine X — saved to history only)", expanded=False):
                 t1, t2, t3 = st.columns(3)
                 formation = t1.selectbox(
                     f"{label} Formation",
@@ -1123,7 +1123,7 @@ with tabs[0]:
                     "transition": transition,
                 }
 
-            with st.expander(f"{label}: Starting XI & Bench Depth (ACTIVE 2nd-half sub boost)", expanded=False):
+            with st.expander(f"{label}: Starting XI & Bench (NOT used by Engine X — only checked against absences)", expanded=False):
                 st.caption("One per line: Player | Position | Role | Rating | Fitness")
                 squad_text = st.text_area(
                     f"{label} squad list",
@@ -1312,7 +1312,7 @@ with tabs[1]:
         g5.metric("BTTS Yes", f"{res['p_btts']:.1%}")
 
         st.markdown(
-            f"**Blended Expected Goals:** {h_name} **{res['exp_home']:.2f}** — **{res['exp_away']:.2f}** {a_name}"
+            f"**Expected Goals (from score matrix):** {h_name} **{res['exp_home']:.2f}** — **{res['exp_away']:.2f}** {a_name}"
         )
         st.caption(f"0–0 Goalless Draw Probability: **{float(res['matrix'][0, 0]):.1%}**")
 
