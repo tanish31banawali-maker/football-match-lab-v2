@@ -1,7 +1,8 @@
-import streamlit as st
+import math
+
 import numpy as np
 import pandas as pd
-from scipy.stats import poisson
+import streamlit as st
 
 # ==============================================================================
 # PAGE CONFIG & STYLING
@@ -70,6 +71,16 @@ COMP_INTENSITY = {
     "International": 0.96,
 }
 
+MAX_GAP_PP = 8.0        # model-vs-market disagreement (percentage points) above which we say NO BET
+MAX_STAKE_PCT = 0.02    # never suggest more than 2% of bankroll
+UNCERTAINTY_SHAPE = 40.0  # Gamma shape for goal-rate uncertainty (higher = narrower). 40 ~= 16% spread.
+
+
+def poisson_pmf(k_values: np.ndarray, lam: float) -> np.ndarray:
+    """Poisson probabilities without scipy."""
+    lgam = np.array([math.lgamma(int(k) + 1) for k in k_values])
+    return np.exp(-lam + k_values * math.log(lam) - lgam)
+
 
 def parse_absences(raw_text: str):
     """
@@ -108,6 +119,25 @@ def parse_absences(raw_text: str):
     return entries, att_pen, def_vuln
 
 
+def absence_line_warnings(raw_text: str) -> list:
+    """Tell the user about lines that are skipped or not understood instead of ignoring them silently."""
+    warnings = []
+    for n, line in enumerate((raw_text or "").splitlines(), 1):
+        if not line.strip():
+            continue
+        parts = [p.strip() for p in line.split("|")]
+        if len(parts) < 4:
+            warnings.append(f"Line {n} is skipped: use `Player | POS | ROLE | STATUS`.")
+            continue
+        if parts[1].upper() not in POS_SPLIT:
+            warnings.append(f"Line {n}: position '{parts[1]}' not recognised (use {', '.join(POS_SPLIT)}). Treated as 50/50.")
+        if parts[2].upper() not in ROLE_WEIGHTS:
+            warnings.append(f"Line {n}: role '{parts[2]}' not recognised (use {', '.join(ROLE_WEIGHTS)}). Default weight used.")
+        if parts[3].upper() not in STATUS_MULTIPLIERS:
+            warnings.append(f"Line {n}: status '{parts[3]}' not recognised (use {', '.join(STATUS_MULTIPLIERS)}). Treated as 50% likely to miss.")
+    return warnings
+
+
 def validate_match_payload(payload: dict) -> list:
     errors = []
     if not payload["home_name"].strip() or not payload["away_name"].strip():
@@ -138,8 +168,9 @@ def dixon_coles_tau(x: int, y: int, lam: float, mu: float, rho: float) -> float:
 def compute_dixon_coles_matrix(lam: float, mu: float, rho: float = -0.11, max_goals: int = 12) -> np.ndarray:
     size = max_goals + 1
     mat = np.zeros((size, size), dtype=np.float64)
-    p_x = poisson.pmf(np.arange(size), lam)
-    p_y = poisson.pmf(np.arange(size), mu)
+    ks = np.arange(size)
+    p_x = poisson_pmf(ks, lam)
+    p_y = poisson_pmf(ks, mu)
     for x in range(size):
         for y in range(size):
             mat[x, y] = p_x[x] * p_y[y] * dixon_coles_tau(x, y, lam, mu, rho)
@@ -224,16 +255,15 @@ def run_simulation(p: dict, n_sims: int = 25000, seed: int = 42) -> dict:
     # 5. Analytical Dixon-Coles 13x13 Matrix
     dc_matrix = compute_dixon_coles_matrix(lam_home, lam_away, rho=-0.11, max_goals=12)
 
-    # 6. Standard Monte Carlo Simulation with Parameter Uncertainty (Gamma-Poisson)
-    # Incorporates match-to-match variance around expected goal rates
-    shape_k = 12.0
+    # 6. Monte Carlo with parameter uncertainty (Gamma-Poisson).
+    # Shape 40 gives roughly a 16% match-to-match spread in goal rates.
+    shape_k = UNCERTAINTY_SHAPE
     sim_lam_h = rng.gamma(shape=shape_k, scale=lam_home / shape_k, size=n_sims)
     sim_lam_a = rng.gamma(shape=shape_k, scale=lam_away / shape_k, size=n_sims)
 
     h_goals = rng.poisson(sim_lam_h)
     a_goals = rng.poisson(sim_lam_a)
 
-    # Apply Dixon-Coles low-score correlation adjustment via rejection/reweighting
     mc_matrix = np.zeros((13, 13), dtype=np.float64)
     hg_c = np.clip(h_goals, 0, 12)
     ag_c = np.clip(a_goals, 0, 12)
@@ -303,7 +333,9 @@ with st.sidebar:
         "- 50% Analytical Dixon-Coles 13×13\n"
         "- 50% Gamma-Poisson Monte Carlo\n"
         "- Explicit `Player | POS | ROLE | STATUS` absence parser\n"
-        "- Strict `> 1.0` bookmaker odds guard"
+        "- Strict `> 1.0` bookmaker odds guard\n"
+        f"- NO BET when model and market differ by more than {MAX_GAP_PP:.0f} pp\n"
+        f"- Stake capped at {MAX_STAKE_PCT:.0%} of bankroll"
     )
 
 # ==============================================================================
@@ -338,7 +370,7 @@ with tab1:
 
         c8, c9, c10 = st.columns(3)
         home_style = c8.selectbox("Style", ["Balanced", "Possession", "High press", "Counterattack", "Low block", "Direct"], key="h_style")
-        home_press = c9.selectbox("Pressing", ["Medium", "Low", "High", "Very high"], key="h_press")
+        home_press = c9.selectbox("Pressing (not used)", ["Medium", "Low", "High", "Very high"], key="h_press")
         home_setpiece = c10.selectbox("Set-piece threat", ["Average", "Strong", "Weak"], key="h_sp")
 
         home_absences = st.text_area(
@@ -347,6 +379,8 @@ with tab1:
             placeholder="Example:\nPlayer A | FWD | STAR | INJURED\nPlayer B | DEF | STARTER | SUSPENDED",
             key="h_abs",
         )
+        for w in absence_line_warnings(home_absences):
+            st.warning(w)
 
     with col_a:
         st.markdown("### ✈️ Away Team")
@@ -366,7 +400,7 @@ with tab1:
 
         c8, c9, c10 = st.columns(3)
         away_style = c8.selectbox("Style", ["Balanced", "Possession", "High press", "Counterattack", "Low block", "Direct"], key="a_style")
-        away_press = c9.selectbox("Pressing", ["Medium", "Low", "High", "Very high"], key="a_press")
+        away_press = c9.selectbox("Pressing (not used)", ["Medium", "Low", "High", "Very high"], key="a_press")
         away_setpiece = c10.selectbox("Set-piece threat", ["Average", "Strong", "Weak"], key="a_sp")
 
         away_absences = st.text_area(
@@ -375,12 +409,14 @@ with tab1:
             placeholder="Example:\nPlayer C | MID | STARTER | DOUBTFUL",
             key="a_abs",
         )
+        for w in absence_line_warnings(away_absences):
+            st.warning(w)
 
     st.divider()
     st.subheader("3. ⚔️ Match Context & 4. 💰 1xBet Decimal Odds")
     mc1, mc2, mc3, mc4, mc5 = st.columns(5)
     competition = mc1.selectbox("Competition", list(COMP_INTENSITY.keys()), key="comp")
-    importance = mc2.selectbox("Importance", ["Regular", "Derby / Rivalry", "Title / Top-4 Six-Pointer", "Relegation Battle", "Knockout / Must-Win"], key="imp")
+    importance = mc2.selectbox("Importance (not used)", ["Regular", "Derby / Rivalry", "Title / Top-4 Six-Pointer", "Relegation Battle", "Knockout / Must-Win"], key="imp")
     home_rest = mc3.number_input("Home rest days", min_value=2, max_value=21, value=7, key="h_rest")
     away_rest = mc4.number_input("Away rest days", min_value=2, max_value=21, value=7, key="a_rest")
     weather = mc5.selectbox("Weather", ["Clear", "Light Rain", "Heavy Rain / Wind", "Snow / Cold"], key="weather")
@@ -495,30 +531,44 @@ with tab3:
 
         st.subheader("💰 1xBet Implied Probability, EV & Fractional Kelly Check")
 
-        imp_1 = 1.0 / p["odds_1"]
-        imp_x = 1.0 / p["odds_x"]
-        imp_2 = 1.0 / p["odds_2"]
-        overround = (imp_1 + imp_x + imp_2 - 1.0) * 100.0
+        raw = np.array([1.0 / p["odds_1"], 1.0 / p["odds_x"], 1.0 / p["odds_2"]])
+        overround = (raw.sum() - 1.0) * 100.0
+        no_vig = raw / raw.sum()
         st.caption(f"Bookmaker 1X2 Overround (Margin): **{overround:.2f}%**")
+
+        model_probs = np.array([r["p_home"], r["p_draw"], r["p_away"]])
+        max_gap = float(np.max(np.abs(model_probs - no_vig))) * 100.0
+        big_gap = max_gap > MAX_GAP_PP
+        if big_gap:
+            st.warning(
+                f"🛑 **NO BET:** the model and the bookmaker's no-vig odds differ by {max_gap:.1f} percentage points "
+                f"on at least one outcome (limit {MAX_GAP_PP:.0f}). The bookmaker is usually right. Check Elo, "
+                "form and injuries before trusting any edge below. Suggested stakes are set to ₹0."
+            )
 
         rows = []
         markets = [
-            (f"{p['home_name']} Win (1)", r["p_home"], p["odds_1"]),
-            ("Draw (X)", r["p_draw"], p["odds_x"]),
-            (f"{p['away_name']} Win (2)", r["p_away"], p["odds_2"]),
+            (f"{p['home_name']} Win (1)", r["p_home"], p["odds_1"], no_vig[0]),
+            ("Draw (X)", r["p_draw"], p["odds_x"], no_vig[1]),
+            (f"{p['away_name']} Win (2)", r["p_away"], p["odds_2"], no_vig[2]),
         ]
 
-        for label, mod_p, dec_odds in markets:
+        for label, mod_p, dec_odds, nv in markets:
             imp_p = 1.0 / dec_odds
             ev = (mod_p * dec_odds) - 1.0
             b = dec_odds - 1.0
             full_kelly = max(0.0, ((b * mod_p) - (1.0 - mod_p)) / b)
-            rec_stake = bankroll_inr * full_kelly * kelly_frac
-            verdict = "POSITIVE EV" if ev > 0.02 else ("FAIR / THIN" if ev > -0.02 else "NEGATIVE EV")
+            rec_stake = min(bankroll_inr * full_kelly * kelly_frac, bankroll_inr * MAX_STAKE_PCT)
+            if big_gap:
+                rec_stake = 0.0
+                verdict = "NO BET (model vs market gap)"
+            else:
+                verdict = "POSITIVE EV" if ev > 0.02 else ("FAIR / THIN" if ev > -0.02 else "NEGATIVE EV")
             rows.append({
                 "Market": label,
                 "1xBet Odds": f"{dec_odds:.2f}",
                 "Implied Prob": f"{imp_p*100:.1f}%",
+                "No-Vig Market": f"{nv*100:.1f}%",
                 "Model Prob": f"{mod_p*100:.1f}%",
                 "Edge (EV)": f"{ev*100:+.1f}%",
                 "Rec. Stake (₹)": f"₹{rec_stake:,.0f}",
@@ -526,3 +576,4 @@ with tab3:
             })
 
         st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
+        st.caption("This model is unproven. Treat results as analysis, not advice, and only stake money you can afford to lose.")
