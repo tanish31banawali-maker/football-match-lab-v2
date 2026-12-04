@@ -1,579 +1,413 @@
+"""
+Football Match Lab V6.2 — BTTS Value & Decision Engine
+------------------------------------------------------
+Standalone module. It does NOT claim to integrate automatically with an
+existing Streamlit app. Import these functions into the app and pass the
+model's expected-goals outputs and bookmaker odds.
+
+Core design:
+- Simulates scorelines from a Dixon-Coles-adjusted Poisson score matrix.
+- Optionally adds modest expected-goals uncertainty.
+- Reports BTTS Yes/No, 1X2, totals and common scorelines.
+- Compares model probabilities with bookmaker prices.
+- Uses historical home/away BTTS rates as context, not as a substitute
+  for the score model.
+- Records bets/results in CSV and calculates basic performance metrics.
+
+No betting system can guarantee profit. Validate probabilities out of
+sample before relying on them.
+"""
+
+from __future__ import annotations
+
+import csv
 import math
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
 
 import numpy as np
-import pandas as pd
-import streamlit as st
-
-# ==============================================================================
-# PAGE CONFIG & STYLING
-# ==============================================================================
-st.set_page_config(
-    page_title="Football Match Simulator (Dixon-Coles + Monte Carlo)",
-    page_icon="⚽",
-    layout="wide",
-    initial_sidebar_state="expanded",
-)
-
-st.markdown("""
-<style>
-    .stTabs [data-baseweb="tab-list"] {
-        gap: 10px;
-    }
-    .stTabs [data-baseweb="tab"] {
-        font-weight: 600;
-        font-size: 15px;
-    }
-</style>
-""", unsafe_allow_html=True)
-
-# ==============================================================================
-# HELPER FUNCTIONS: ABSENCES, VALIDATION & DIXON-COLES + MONTE CARLO ENGINE
-# ==============================================================================
-ROLE_WEIGHTS = {
-    "STAR": 0.11,
-    "STARTER": 0.065,
-    "ROTATION": 0.025,
-    "BENCH": 0.005,
-}
-
-STATUS_MULTIPLIERS = {
-    "OUT": 1.0,
-    "INJURED": 1.0,
-    "SUSPENDED": 1.0,
-    "DOUBTFUL": 0.55,
-    "QUESTIONABLE": 0.45,
-}
-
-POS_SPLIT = {
-    "FWD": (0.85, 0.15),
-    "MID": (0.55, 0.45),
-    "DEF": (0.15, 0.85),
-    "GK":  (0.05, 0.95),
-}
-
-TACTICAL_MATRIX = {
-    ("Possession", "Low block"): (-0.04, -0.05),
-    ("Possession", "Counterattack"): (0.03, 0.06),
-    ("High press", "Possession"): (0.05, 0.04),
-    ("Counterattack", "High press"): (0.06, 0.03),
-    ("Direct", "High press"): (0.04, 0.02),
-}
-
-COMP_INTENSITY = {
-    "Premier League": 1.04,
-    "LaLiga": 1.02,
-    "Serie A": 1.00,
-    "Bundesliga": 1.06,
-    "Ligue 1": 1.01,
-    "Champions League": 1.08,
-    "Europa League": 1.05,
-    "Domestic Cup": 0.98,
-    "International": 0.96,
-}
-
-MAX_GAP_PP = 8.0        # model-vs-market disagreement (percentage points) above which we say NO BET
-MAX_STAKE_PCT = 0.02    # never suggest more than 2% of bankroll
-UNCERTAINTY_SHAPE = 40.0  # Gamma shape for goal-rate uncertainty (higher = narrower). 40 ~= 16% spread.
 
 
-def poisson_pmf(k_values: np.ndarray, lam: float) -> np.ndarray:
-    """Poisson probabilities without scipy."""
-    lgam = np.array([math.lgamma(int(k) + 1) for k in k_values])
-    return np.exp(-lam + k_values * math.log(lam) - lgam)
-
-
-def parse_absences(raw_text: str):
-    """
-    Parses lines formatted as: Player Name | POS | ROLE | STATUS
-    Returns list of dicts and net (attack_penalty, defense_vulnerability).
-    """
-    entries = []
-    att_pen = 0.0
-    def_vuln = 0.0
-
-    if not raw_text or not raw_text.strip():
-        return entries, 0.0, 0.0
-
-    for line in raw_text.strip().splitlines():
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 4:
-            continue
-        name, pos, role, status = parts[0], parts[1].upper(), parts[2].upper(), parts[3].upper()
-        base_w = ROLE_WEIGHTS.get(role, 0.03)
-        stat_m = STATUS_MULTIPLIERS.get(status, 0.5)
-        a_share, d_share = POS_SPLIT.get(pos, (0.5, 0.5))
-
-        impact = base_w * stat_m
-        att_pen += impact * a_share
-        def_vuln += impact * d_share
-        entries.append({
-            "Player": name,
-            "Pos": pos,
-            "Role": role,
-            "Status": status,
-            "Impact": round(impact, 4),
-        })
-
-    att_pen = min(att_pen, 0.34)
-    def_vuln = min(def_vuln, 0.36)
-    return entries, att_pen, def_vuln
-
-
-def absence_line_warnings(raw_text: str) -> list:
-    """Tell the user about lines that are skipped or not understood instead of ignoring them silently."""
-    warnings = []
-    for n, line in enumerate((raw_text or "").splitlines(), 1):
-        if not line.strip():
-            continue
-        parts = [p.strip() for p in line.split("|")]
-        if len(parts) < 4:
-            warnings.append(f"Line {n} is skipped: use `Player | POS | ROLE | STATUS`.")
-            continue
-        if parts[1].upper() not in POS_SPLIT:
-            warnings.append(f"Line {n}: position '{parts[1]}' not recognised (use {', '.join(POS_SPLIT)}). Treated as 50/50.")
-        if parts[2].upper() not in ROLE_WEIGHTS:
-            warnings.append(f"Line {n}: role '{parts[2]}' not recognised (use {', '.join(ROLE_WEIGHTS)}). Default weight used.")
-        if parts[3].upper() not in STATUS_MULTIPLIERS:
-            warnings.append(f"Line {n}: status '{parts[3]}' not recognised (use {', '.join(STATUS_MULTIPLIERS)}). Treated as 50% likely to miss.")
-    return warnings
-
-
-def validate_match_payload(payload: dict) -> list:
-    errors = []
-    if not payload["home_name"].strip() or not payload["away_name"].strip():
-        errors.append("Both Home and Away team names are required.")
-    if payload["home_gf"] < 0 or payload["home_ga"] < 0 or payload["away_gf"] < 0 or payload["away_ga"] < 0:
-        errors.append("Goals scored/conceded cannot be negative.")
-    if payload["home_xg"] <= 0 or payload["away_xg"] <= 0:
-        errors.append("Expected Goals (xG) must be greater than 0.")
-    if not (1200 <= payload["home_elo"] <= 2300 and 1200 <= payload["away_elo"] <= 2300):
-        errors.append("Elo ratings must be between 1200 and 2300.")
-    if payload["odds_1"] <= 1.0 or payload["odds_x"] <= 1.0 or payload["odds_2"] <= 1.0:
-        errors.append("All three 1x2 decimal odds (Home, Draw, Away) must be strictly greater than 1.0.")
-    return errors
-
-
-def dixon_coles_tau(x: int, y: int, lam: float, mu: float, rho: float) -> float:
-    if x == 0 and y == 0:
-        return 1.0 - (lam * mu * rho)
-    elif x == 0 and y == 1:
-        return 1.0 + (lam * rho)
-    elif x == 1 and y == 0:
-        return 1.0 + (mu * rho)
-    elif x == 1 and y == 1:
+def _dc_tau(home_goals: int, away_goals: int,
+            home_xg: float, away_xg: float, rho: float) -> float:
+    """Dixon-Coles low-score adjustment factor."""
+    if home_goals == 0 and away_goals == 0:
+        return 1.0 - (home_xg * away_xg * rho)
+    if home_goals == 0 and away_goals == 1:
+        return 1.0 + (home_xg * rho)
+    if home_goals == 1 and away_goals == 0:
+        return 1.0 + (away_xg * rho)
+    if home_goals == 1 and away_goals == 1:
         return 1.0 - rho
     return 1.0
 
 
-def compute_dixon_coles_matrix(lam: float, mu: float, rho: float = -0.11, max_goals: int = 12) -> np.ndarray:
-    size = max_goals + 1
-    mat = np.zeros((size, size), dtype=np.float64)
-    ks = np.arange(size)
-    p_x = poisson_pmf(ks, lam)
-    p_y = poisson_pmf(ks, mu)
-    for x in range(size):
-        for y in range(size):
-            mat[x, y] = p_x[x] * p_y[y] * dixon_coles_tau(x, y, lam, mu, rho)
-    mat = np.clip(mat, 0.0, None)
-    mat /= mat.sum()
-    return mat
+def _score_matrix(home_xg: float, away_xg: float,
+                  rho: float = -0.13, max_goals: int = 10) -> np.ndarray:
+    """Build a normalized joint score probability matrix."""
+    if home_xg <= 0 or away_xg <= 0:
+        raise ValueError("Both expected-goals values must be greater than zero.")
+    if not (-0.5 <= rho <= 0.5):
+        raise ValueError("rho must be between -0.5 and 0.5.")
+
+    goals = np.arange(max_goals + 1)
+    home_p = np.exp(-home_xg) * np.power(home_xg, goals) / np.array(
+        [math.factorial(int(g)) for g in goals], dtype=float
+    )
+    away_p = np.exp(-away_xg) * np.power(away_xg, goals) / np.array(
+        [math.factorial(int(g)) for g in goals], dtype=float
+    )
+    matrix = np.outer(home_p, away_p)
+
+    # Apply Dixon-Coles correction to the four low-score cells.
+    for h in range(2):
+        for a in range(2):
+            matrix[h, a] *= _dc_tau(h, a, home_xg, away_xg, rho)
+
+    matrix = np.clip(matrix, 0.0, None)
+    total = matrix.sum()
+    if total <= 0:
+        raise RuntimeError("Score probability matrix could not be normalized.")
+    return matrix / total
 
 
-def run_simulation(p: dict, n_sims: int = 25000, seed: int = 42) -> dict:
-    rng = np.random.default_rng(seed)
+def simulate_match(
+    home_xg: float,
+    away_xg: float,
+    simulations: int = 50_000,
+    rho: float = -0.13,
+    xg_uncertainty: float = 0.0,
+    random_seed: Optional[int] = 42,
+    max_goals: int = 10,
+) -> dict:
+    """
+    Monte Carlo simulation using a Dixon-Coles-adjusted score matrix.
 
-    # 1. Sample-size shrinkage toward league average (1.42 goals)
-    league_avg = 1.42
-    w_h = p["home_sample"] / (p["home_sample"] + 6.0)
-    w_a = p["away_sample"] / (p["away_sample"] + 6.0)
+    xg_uncertainty is the standard deviation of a lognormal multiplier.
+    Use 0.0 to disable uncertainty. It is a modelling assumption, not
+    a measured fact. Avoid large values unless calibrated historically.
+    """
+    if simulations < 1:
+        raise ValueError("simulations must be at least 1.")
+    if xg_uncertainty < 0:
+        raise ValueError("xg_uncertainty cannot be negative.")
 
-    h_gf_shrunk = w_h * p["home_gf"] + (1 - w_h) * league_avg
-    h_ga_shrunk = w_h * p["home_ga"] + (1 - w_h) * league_avg
-    a_gf_shrunk = w_a * p["away_gf"] + (1 - w_a) * league_avg
-    a_ga_shrunk = w_a * p["away_ga"] + (1 - w_a) * league_avg
+    rng = np.random.default_rng(random_seed)
 
-    # 2. Blend actual goals (45%) and xG/xGA (55%)
-    h_att = 0.45 * h_gf_shrunk + 0.55 * p["home_xg"]
-    h_def = 0.45 * h_ga_shrunk + 0.55 * p["home_xga"]
-    a_att = 0.45 * a_gf_shrunk + 0.55 * p["away_xg"]
-    a_def = 0.45 * a_ga_shrunk + 0.55 * p["away_xga"]
+    if xg_uncertainty > 0:
+        # Mean-one lognormal multipliers preserve the average xG.
+        sigma = float(xg_uncertainty)
+        mu = -0.5 * sigma * sigma
+        home_rates = home_xg * rng.lognormal(mu, sigma, simulations)
+        away_rates = away_xg * rng.lognormal(mu, sigma, simulations)
 
-    # 3. Elo & Venue adjustment
-    elo_diff = p["home_elo"] - p["away_elo"]
-    elo_mult_h = np.clip(1.0 + (elo_diff / 1450.0), 0.72, 1.38)
-    elo_mult_a = np.clip(1.0 - (elo_diff / 1450.0), 0.72, 1.38)
-
-    if p["home_scope"] == "Home matches only" and p["away_scope"] == "Away matches only":
-        venue_factor = 1.03
-        venue_note = "1.03x (Reduced: home/away splits already isolate venue effect)"
-    elif p["home_scope"] == "Home matches only" or p["away_scope"] == "Away matches only":
-        venue_factor = 1.055
-        venue_note = "1.055x (Partial split adjustment)"
+        # Draw scorelines per simulation from the corresponding DC matrix.
+        # This loop is slower but permits match-level rate uncertainty.
+        home_goals = np.empty(simulations, dtype=int)
+        away_goals = np.empty(simulations, dtype=int)
+        for i, (lh, la) in enumerate(zip(home_rates, away_rates)):
+            matrix = _score_matrix(float(lh), float(la), rho, max_goals)
+            idx = rng.choice(matrix.size, p=matrix.ravel())
+            home_goals[i], away_goals[i] = np.unravel_index(idx, matrix.shape)
     else:
-        venue_factor = 1.08
-        venue_note = "1.08x (Standard venue multiplier)"
+        matrix = _score_matrix(home_xg, away_xg, rho, max_goals)
+        sampled = rng.choice(matrix.size, size=simulations, p=matrix.ravel())
+        home_goals, away_goals = np.unravel_index(sampled, matrix.shape)
 
-    # 4. Absences, Rest, Tactical Matchup & Weather
-    _, h_att_pen, h_def_vuln = parse_absences(p["home_absences"])
-    _, a_att_pen, a_def_vuln = parse_absences(p["away_absences"])
+    total_goals = home_goals + away_goals
+    btts_yes = (home_goals > 0) & (away_goals > 0)
+    home_win = home_goals > away_goals
+    draw = home_goals == away_goals
+    away_win = home_goals < away_goals
 
-    rest_h = 0.94 if p["home_rest"] <= 3 else (0.98 if p["home_rest"] == 4 else 1.00)
-    rest_a = 0.94 if p["away_rest"] <= 3 else (0.98 if p["away_rest"] == 4 else 1.00)
+    score_counts = Counter(zip(home_goals.tolist(), away_goals.tolist()))
 
-    tac_h, tac_a = TACTICAL_MATRIX.get((p["home_style"], p["away_style"]), (0.0, 0.0))
-    sp_bonus_h = 0.04 if p["home_setpiece"] == "Strong" else (-0.02 if p["home_setpiece"] == "Weak" else 0.0)
-    sp_bonus_a = 0.04 if p["away_setpiece"] == "Strong" else (-0.02 if p["away_setpiece"] == "Weak" else 0.0)
-
-    weather_mult = {"Clear": 1.00, "Light Rain": 0.97, "Heavy Rain / Wind": 0.91, "Snow / Cold": 0.92}.get(p["weather"], 1.0)
-    comp_mult = COMP_INTENSITY.get(p["competition"], 1.0)
-
-    lam_home = (
-        ((h_att + a_def) / 2.0)
-        * elo_mult_h
-        * venue_factor
-        * (1.0 - h_att_pen)
-        * (1.0 + a_def_vuln)
-        * rest_h
-        * (1.0 + tac_h + sp_bonus_h)
-        * weather_mult
-        * comp_mult
-    )
-    lam_away = (
-        ((a_att + h_def) / 2.0)
-        * elo_mult_a
-        * (1.0 - a_att_pen)
-        * (1.0 + h_def_vuln)
-        * rest_a
-        * (1.0 + tac_a + sp_bonus_a)
-        * weather_mult
-        * comp_mult
-    )
-
-    lam_home = float(np.clip(lam_home, 0.22, 4.40))
-    lam_away = float(np.clip(lam_away, 0.22, 4.40))
-
-    # 5. Analytical Dixon-Coles 13x13 Matrix
-    dc_matrix = compute_dixon_coles_matrix(lam_home, lam_away, rho=-0.11, max_goals=12)
-
-    # 6. Monte Carlo with parameter uncertainty (Gamma-Poisson).
-    # Shape 40 gives roughly a 16% match-to-match spread in goal rates.
-    shape_k = UNCERTAINTY_SHAPE
-    sim_lam_h = rng.gamma(shape=shape_k, scale=lam_home / shape_k, size=n_sims)
-    sim_lam_a = rng.gamma(shape=shape_k, scale=lam_away / shape_k, size=n_sims)
-
-    h_goals = rng.poisson(sim_lam_h)
-    a_goals = rng.poisson(sim_lam_a)
-
-    mc_matrix = np.zeros((13, 13), dtype=np.float64)
-    hg_c = np.clip(h_goals, 0, 12)
-    ag_c = np.clip(a_goals, 0, 12)
-    np.add.at(mc_matrix, (hg_c, ag_c), 1.0)
-    for x in range(2):
-        for y in range(2):
-            mc_matrix[x, y] *= dixon_coles_tau(x, y, lam_home, lam_away, rho=-0.11)
-    mc_matrix = np.clip(mc_matrix, 0.0, None)
-    mc_matrix /= mc_matrix.sum()
-
-    # 7. Blend Analytical Dixon-Coles (50%) + Monte Carlo Matrix (50%)
-    blended_matrix = 0.50 * dc_matrix + 0.50 * mc_matrix
-    blended_matrix /= blended_matrix.sum()
-
-    p_home = float(np.tril(blended_matrix, k=-1).sum())
-    p_draw = float(np.trace(blended_matrix))
-    p_away = float(np.triu(blended_matrix, k=1).sum())
-
-    tot_grid = np.add.outer(np.arange(13), np.arange(13))
-    p_o15 = float(blended_matrix[tot_grid >= 2].sum())
-    p_o25 = float(blended_matrix[tot_grid >= 3].sum())
-    p_o35 = float(blended_matrix[tot_grid >= 4].sum())
-    p_o45 = float(blended_matrix[tot_grid >= 5].sum())
-
-    btts_mask = np.outer(np.arange(13) >= 1, np.arange(13) >= 1)
-    p_btts = float(blended_matrix[btts_mask].sum())
-
-    score_rows = []
-    for i in range(13):
-        for j in range(13):
-            score_rows.append({"Score": f"{i}-{j}", "Probability": blended_matrix[i, j]})
-    score_df = pd.DataFrame(score_rows).sort_values("Probability", ascending=False).reset_index(drop=True)
+    def pct(mask) -> float:
+        return round(float(np.mean(mask) * 100), 2)
 
     return {
-        "lam_home": lam_home,
-        "lam_away": lam_away,
-        "venue_factor": venue_factor,
-        "venue_note": venue_note,
-        "p_home": p_home,
-        "p_draw": p_draw,
-        "p_away": p_away,
-        "p_1x": p_home + p_draw,
-        "p_x2": p_away + p_draw,
-        "p_12": p_home + p_away,
-        "p_o15": p_o15,
-        "p_o25": p_o25,
-        "p_o35": p_o35,
-        "p_o45": p_o45,
-        "p_btts": p_btts,
-        "p_00": float(blended_matrix[0, 0]),
-        "score_df": score_df,
+        "simulations": simulations,
+        "home_xg": round(float(home_xg), 3),
+        "away_xg": round(float(away_xg), 3),
+        "rho": rho,
+        "xg_uncertainty": xg_uncertainty,
+        "home_win_pct": pct(home_win),
+        "draw_pct": pct(draw),
+        "away_win_pct": pct(away_win),
+        "home_or_draw_pct": pct(home_win | draw),
+        "away_or_draw_pct": pct(away_win | draw),
+        "btts_yes_pct": pct(btts_yes),
+        "btts_no_pct": pct(~btts_yes),
+        "over_1_5_pct": pct(total_goals >= 2),
+        "over_2_5_pct": pct(total_goals >= 3),
+        "over_3_5_pct": pct(total_goals >= 4),
+        "top_scorelines": [
+            {
+                "score": f"{h}-{a}",
+                "probability_pct": round(n / simulations * 100, 2),
+            }
+            for (h, a), n in score_counts.most_common(10)
+        ],
     }
 
 
-# ==============================================================================
-# SIDEBAR CONTROLS
-# ==============================================================================
-with st.sidebar:
-    st.title("⚙️ Engine Settings")
-    st.caption("Dixon-Coles + Monte Carlo Match Simulator")
-    n_sims = st.select_slider("Monte Carlo Iterations", options=[10000, 25000, 50000, 100000], value=25000)
-    bankroll_inr = st.number_input("Bankroll Reference (₹)", min_value=100, max_value=10000000, value=10000, step=500)
-    kelly_frac = st.slider("Fractional Kelly Sizing", min_value=0.10, max_value=0.50, value=0.25, step=0.05)
-    st.divider()
-    st.info(
-        "**Model Architecture:**\n"
-        "- 50% Analytical Dixon-Coles 13×13\n"
-        "- 50% Gamma-Poisson Monte Carlo\n"
-        "- Explicit `Player | POS | ROLE | STATUS` absence parser\n"
-        "- Strict `> 1.0` bookmaker odds guard\n"
-        f"- NO BET when model and market differ by more than {MAX_GAP_PP:.0f} pp\n"
-        f"- Stake capped at {MAX_STAKE_PCT:.0%} of bankroll"
-    )
+def historical_btts_context(
+    home_team_home_btts: Optional[float],
+    away_team_away_btts: Optional[float],
+    home_sample: Optional[int] = None,
+    away_sample: Optional[int] = None,
+    league_btts_rate: Optional[float] = None,
+) -> dict:
+    """
+    Summarize venue-specific historical BTTS rates.
+    Rates must be entered as percentages, e.g. 57 for 57%.
+    This is contextual evidence only; it is not added to the Monte Carlo
+    probability, which would risk double-counting the same scoring data.
+    """
+    values = [v for v in (home_team_home_btts, away_team_away_btts)
+              if v is not None]
+    for value in values:
+        if not 0 <= value <= 100:
+            raise ValueError("Historical BTTS rates must be percentages 0–100.")
 
-# ==============================================================================
-# MAIN TABS
-# ==============================================================================
-st.title("⚽ Football Match Simulator (Dixon-Coles + Monte Carlo)")
-tab1, tab2, tab3 = st.tabs([
-    "🛠️ 1. Manual Builder",
-    "📊 2. Simulation Results",
-    "💰 3. 1xBet EV & Value Analyzer",
-])
+    result = {
+        "home_team_home_btts_pct": home_team_home_btts,
+        "away_team_away_btts_pct": away_team_away_btts,
+        "home_sample": home_sample,
+        "away_sample": away_sample,
+        "simple_venue_average_pct": (
+            round(sum(values) / len(values), 2) if values else None
+        ),
+        "league_btts_rate_pct": league_btts_rate,
+        "warning": (
+            "Historical rates are descriptive, small samples are noisy, "
+            "and this context is not blended into the simulated probability."
+        ),
+    }
+    return result
 
-with tab1:
-    st.subheader("1. 🏠 Home Team & 2. ✈️ Away Team Inputs")
-    col_h, col_a = st.columns(2)
 
-    with col_h:
-        st.markdown("### 🏠 Home Team")
-        home_name = st.text_input("Team Name", value="Home FC", key="h_name")
-        c1, c2 = st.columns(2)
-        home_gf = c1.number_input("Avg Goals Scored (GF)", min_value=0.0, max_value=6.0, value=1.65, step=0.05, key="h_gf")
-        home_ga = c2.number_input("Avg Goals Conceded (GA)", min_value=0.0, max_value=6.0, value=1.10, step=0.05, key="h_ga")
-
-        c3, c4, c5 = st.columns(3)
-        home_elo = c3.number_input("Elo Rating", min_value=1200, max_value=2300, value=1820, step=5, key="h_elo")
-        home_sample = c4.number_input("Sample Size", min_value=1, max_value=50, value=12, step=1, key="h_samp")
-        home_scope = c5.selectbox("Scope", ["League only", "Home matches only", "All competitions"], key="h_scope")
-
-        c6, c7 = st.columns(2)
-        home_xg = c6.number_input("xG / match", min_value=0.1, max_value=5.0, value=1.60, step=0.05, key="h_xg")
-        home_xga = c7.number_input("xGA / match", min_value=0.1, max_value=5.0, value=1.12, step=0.05, key="h_xga")
-
-        c8, c9, c10 = st.columns(3)
-        home_style = c8.selectbox("Style", ["Balanced", "Possession", "High press", "Counterattack", "Low block", "Direct"], key="h_style")
-        home_press = c9.selectbox("Pressing (not used)", ["Medium", "Low", "High", "Very high"], key="h_press")
-        home_setpiece = c10.selectbox("Set-piece threat", ["Average", "Strong", "Weak"], key="h_sp")
-
-        home_absences = st.text_area(
-            "Injuries & Suspensions (`Player | POS | ROLE | STATUS`)",
-            height=130,
-            placeholder="Example:\nPlayer A | FWD | STAR | INJURED\nPlayer B | DEF | STARTER | SUSPENDED",
-            key="h_abs",
-        )
-        for w in absence_line_warnings(home_absences):
-            st.warning(w)
-
-    with col_a:
-        st.markdown("### ✈️ Away Team")
-        away_name = st.text_input("Team Name", value="Away FC", key="a_name")
-        c1, c2 = st.columns(2)
-        away_gf = c1.number_input("Avg Goals Scored (GF)", min_value=0.0, max_value=6.0, value=1.40, step=0.05, key="a_gf")
-        away_ga = c2.number_input("Avg Goals Conceded (GA)", min_value=0.0, max_value=6.0, value=1.30, step=0.05, key="a_ga")
-
-        c3, c4, c5 = st.columns(3)
-        away_elo = c3.number_input("Elo Rating", min_value=1200, max_value=2300, value=1780, step=5, key="a_elo")
-        away_sample = c4.number_input("Sample Size", min_value=1, max_value=50, value=12, step=1, key="a_samp")
-        away_scope = c5.selectbox("Scope", ["League only", "Away matches only", "All competitions"], key="a_scope")
-
-        c6, c7 = st.columns(2)
-        away_xg = c6.number_input("xG / match", min_value=0.1, max_value=5.0, value=1.38, step=0.05, key="a_xg")
-        away_xga = c7.number_input("xGA / match", min_value=0.1, max_value=5.0, value=1.32, step=0.05, key="a_xga")
-
-        c8, c9, c10 = st.columns(3)
-        away_style = c8.selectbox("Style", ["Balanced", "Possession", "High press", "Counterattack", "Low block", "Direct"], key="a_style")
-        away_press = c9.selectbox("Pressing (not used)", ["Medium", "Low", "High", "Very high"], key="a_press")
-        away_setpiece = c10.selectbox("Set-piece threat", ["Average", "Strong", "Weak"], key="a_sp")
-
-        away_absences = st.text_area(
-            "Injuries & Suspensions (`Player | POS | ROLE | STATUS`)",
-            height=130,
-            placeholder="Example:\nPlayer C | MID | STARTER | DOUBTFUL",
-            key="a_abs",
-        )
-        for w in absence_line_warnings(away_absences):
-            st.warning(w)
-
-    st.divider()
-    st.subheader("3. ⚔️ Match Context & 4. 💰 1xBet Decimal Odds")
-    mc1, mc2, mc3, mc4, mc5 = st.columns(5)
-    competition = mc1.selectbox("Competition", list(COMP_INTENSITY.keys()), key="comp")
-    importance = mc2.selectbox("Importance (not used)", ["Regular", "Derby / Rivalry", "Title / Top-4 Six-Pointer", "Relegation Battle", "Knockout / Must-Win"], key="imp")
-    home_rest = mc3.number_input("Home rest days", min_value=2, max_value=21, value=7, key="h_rest")
-    away_rest = mc4.number_input("Away rest days", min_value=2, max_value=21, value=7, key="a_rest")
-    weather = mc5.selectbox("Weather", ["Clear", "Light Rain", "Heavy Rain / Wind", "Snow / Cold"], key="weather")
-
-    oc1, oc2, oc3 = st.columns(3)
-    odds_1 = oc1.number_input("Home Win (1) Odds", min_value=1.01, max_value=100.0, value=1.85, step=0.01, key="o1")
-    odds_x = oc2.number_input("Draw (X) Odds", min_value=1.01, max_value=100.0, value=3.60, step=0.01, key="ox")
-    odds_2 = oc3.number_input("Away Win (2) Odds", min_value=1.01, max_value=100.0, value=4.20, step=0.01, key="o2")
-
-    run_btn = st.button("🚀 Validate Manual Builder & Run Simulation", type="primary", use_container_width=True)
-
-    if run_btn:
-        payload = {
-            "home_name": home_name,
-            "home_gf": home_gf,
-            "home_ga": home_ga,
-            "home_elo": home_elo,
-            "home_sample": home_sample,
-            "home_scope": home_scope,
-            "home_xg": home_xg,
-            "home_xga": home_xga,
-            "home_style": home_style,
-            "home_press": home_press,
-            "home_setpiece": home_setpiece,
-            "home_absences": home_absences,
-            "away_name": away_name,
-            "away_gf": away_gf,
-            "away_ga": away_ga,
-            "away_elo": away_elo,
-            "away_sample": away_sample,
-            "away_scope": away_scope,
-            "away_xg": away_xg,
-            "away_xga": away_xga,
-            "away_style": away_style,
-            "away_press": away_press,
-            "away_setpiece": away_setpiece,
-            "away_absences": away_absences,
-            "competition": competition,
-            "importance": importance,
-            "home_rest": home_rest,
-            "away_rest": away_rest,
-            "weather": weather,
-            "odds_1": odds_1,
-            "odds_x": odds_x,
-            "odds_2": odds_2,
+def assess_market(
+    model_probability_pct: float,
+    decimal_odds: Optional[float],
+    min_edge_pct_points: float = 3.0,
+    min_ev_pct: float = 2.0,
+) -> dict:
+    """
+    Compare a model probability with one decimal-odds quote.
+    The edge is model probability minus raw implied probability.
+    EV is per unit stake: p * odds - 1.
+    """
+    if not 0 <= model_probability_pct <= 100:
+        raise ValueError("Model probability must be between 0 and 100.")
+    if decimal_odds is None:
+        return {
+            "model_probability_pct": model_probability_pct,
+            "decimal_odds": None,
+            "fair_odds": (
+                round(100 / model_probability_pct, 3)
+                if model_probability_pct > 0 else None
+            ),
+            "implied_probability_pct": None,
+            "edge_percentage_points": None,
+            "expected_value_pct": None,
+            "decision": "WATCH — enter bookmaker odds",
         }
+    if decimal_odds <= 1.0:
+        raise ValueError("Decimal odds must be greater than 1.0.")
 
-        errs = validate_match_payload(payload)
-        if errs:
-            for e in errs:
-                st.error(e)
-        else:
-            with st.spinner("Running Dixon-Coles + Monte Carlo Simulation..."):
-                res = run_simulation(payload, n_sims=n_sims)
-                st.session_state["sim_payload"] = payload
-                st.session_state["sim_result"] = res
-            st.success(f"Simulation complete for **{home_name} vs {away_name}**! Check **Tab 2** and **Tab 3**.")
+    implied = 100.0 / decimal_odds
+    edge = model_probability_pct - implied
+    ev = (model_probability_pct / 100.0) * decimal_odds - 1.0
 
-with tab2:
-    if "sim_result" not in st.session_state:
-        st.info("Fill in **Tab 1: Manual Builder** and click **Validate Manual Builder & Run Simulation**.")
+    if edge >= min_edge_pct_points and ev * 100 >= min_ev_pct:
+        decision = "POTENTIAL VALUE — validate inputs and price"
+    elif ev > 0:
+        decision = "WATCH — thin edge; model uncertainty may erase it"
     else:
-        p = st.session_state["sim_payload"]
-        r = st.session_state["sim_result"]
-        h_entries, _, _ = parse_absences(p["home_absences"])
-        a_entries, _, _ = parse_absences(p["away_absences"])
+        decision = "NO BET — negative expected value at this price"
 
-        st.subheader(f"Dixon-Coles + Monte Carlo Simulation: {p['home_name']} vs {p['away_name']}")
+    return {
+        "model_probability_pct": round(model_probability_pct, 2),
+        "decimal_odds": decimal_odds,
+        "fair_odds": (
+            round(100 / model_probability_pct, 3)
+            if model_probability_pct > 0 else None
+        ),
+        "implied_probability_pct": round(implied, 2),
+        "edge_percentage_points": round(edge, 2),
+        "expected_value_pct": round(ev * 100, 2),
+        "decision": decision,
+    }
 
-        top1, top2, top3, top4 = st.columns(4)
-        top1.metric(f"{p['home_name']} Elo", f"{p['home_elo']:.1f}")
-        top2.metric(f"{p['away_name']} Elo", f"{p['away_elo']:.1f}")
-        top3.metric("Effective Venue Factor", f"{r['venue_factor']:.2f}x")
-        top4.metric("Absences Logged", f"{len(h_entries)} H / {len(a_entries)} A")
-        st.caption(f"Venue adjustment: {r['venue_note']}")
 
-        st.divider()
-        m1, m2, m3 = st.columns(3)
-        m1.metric(f"🏠 {p['home_name']} Win (1)", f"{r['p_home']*100:.1f}%")
-        m2.metric("🤝 Draw (X)", f"{r['p_draw']*100:.1f}%")
-        m3.metric(f"✈️ {p['away_name']} Win (2)", f"{r['p_away']*100:.1f}%")
+def assess_btts(
+    simulation: dict,
+    btts_yes_odds: Optional[float] = None,
+    btts_no_odds: Optional[float] = None,
+    min_edge_pct_points: float = 3.0,
+    min_ev_pct: float = 2.0,
+) -> dict:
+    """Assess BTTS Yes and BTTS No separately."""
+    return {
+        "BTTS Yes": assess_market(
+            simulation["btts_yes_pct"], btts_yes_odds,
+            min_edge_pct_points, min_ev_pct
+        ),
+        "BTTS No": assess_market(
+            simulation["btts_no_pct"], btts_no_odds,
+            min_edge_pct_points, min_ev_pct
+        ),
+    }
 
-        dc1, dc2, dc3 = st.columns(3)
-        dc1.metric("Double Chance 1X", f"{r['p_1x']*100:.1f}%")
-        dc2.metric("Double Chance X2", f"{r['p_x2']*100:.1f}%")
-        dc3.metric("Double Chance 12", f"{r['p_12']*100:.1f}%")
 
-        g1, g2, g3, g4, g5 = st.columns(5)
-        g1.metric("Over 1.5", f"{r['p_o15']*100:.1f}%")
-        g2.metric("Over 2.5", f"{r['p_o25']*100:.1f}%")
-        g3.metric("Over 3.5", f"{r['p_o35']*100:.1f}%")
-        g4.metric("Over 4.5", f"{r['p_o45']*100:.1f}%")
-        g5.metric("BTTS Yes", f"{r['p_btts']*100:.1f}%")
+def append_prediction(
+    csv_path: str,
+    match: str,
+    kickoff_date: str,
+    simulation: dict,
+    btts_yes_odds: Optional[float] = None,
+    btts_no_odds: Optional[float] = None,
+) -> None:
+    """Append a pre-match prediction to a CSV audit log."""
+    path = Path(csv_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fields = [
+        "timestamp_utc", "match", "kickoff_date", "home_xg", "away_xg",
+        "simulations", "rho", "btts_yes_pct", "btts_no_pct",
+        "btts_yes_odds", "btts_no_odds", "actual_btts",
+        "closing_btts_yes_odds",
+    ]
+    row = {
+        "timestamp_utc": datetime.now(timezone.utc).isoformat(),
+        "match": match,
+        "kickoff_date": kickoff_date,
+        "home_xg": simulation["home_xg"],
+        "away_xg": simulation["away_xg"],
+        "simulations": simulation["simulations"],
+        "rho": simulation["rho"],
+        "btts_yes_pct": simulation["btts_yes_pct"],
+        "btts_no_pct": simulation["btts_no_pct"],
+        "btts_yes_odds": btts_yes_odds,
+        "btts_no_odds": btts_no_odds,
+        "actual_btts": "",
+        "closing_btts_yes_odds": "",
+    }
+    exists = path.exists()
+    with path.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.DictWriter(f, fieldnames=fields)
+        if not exists:
+            writer.writeheader()
+        writer.writerow(row)
 
-        st.markdown(
-            f"**Expected Goals (xG):** {p['home_name']} **{r['lam_home']:.2f}** — **{r['lam_away']:.2f}** {p['away_name']}  \n"
-            f"**0–0 Goalless Draw Probability:** **{r['p_00']*100:.1f}%**"
-        )
 
-        st.divider()
-        st.subheader("Most Likely Exact Scorelines")
-        top_scores = r["score_df"].head(12).copy()
-        top_scores["Probability"] = top_scores["Probability"].map(lambda x: f"{x*100:.2f}%")
-        st.dataframe(top_scores, use_container_width=True, hide_index=True)
+def settle_prediction(
+    csv_path: str,
+    match: str,
+    actual_btts: bool,
+    closing_btts_yes_odds: Optional[float] = None,
+) -> bool:
+    """
+    Settle the most recent unsettled row for a match.
+    actual_btts=True means both teams scored; False means BTTS No.
+    """
+    path = Path(csv_path)
+    if not path.exists():
+        raise FileNotFoundError(csv_path)
 
-with tab3:
-    if "sim_result" not in st.session_state:
-        st.info("Run a simulation in **Tab 1** first to evaluate 1xBet value and Kelly staking.")
-    else:
-        p = st.session_state["sim_payload"]
-        r = st.session_state["sim_result"]
+    with path.open("r", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+        fields = list(rows[0].keys()) if rows else []
 
-        st.subheader("💰 1xBet Implied Probability, EV & Fractional Kelly Check")
-
-        raw = np.array([1.0 / p["odds_1"], 1.0 / p["odds_x"], 1.0 / p["odds_2"]])
-        overround = (raw.sum() - 1.0) * 100.0
-        no_vig = raw / raw.sum()
-        st.caption(f"Bookmaker 1X2 Overround (Margin): **{overround:.2f}%**")
-
-        model_probs = np.array([r["p_home"], r["p_draw"], r["p_away"]])
-        max_gap = float(np.max(np.abs(model_probs - no_vig))) * 100.0
-        big_gap = max_gap > MAX_GAP_PP
-        if big_gap:
-            st.warning(
-                f"🛑 **NO BET:** the model and the bookmaker's no-vig odds differ by {max_gap:.1f} percentage points "
-                f"on at least one outcome (limit {MAX_GAP_PP:.0f}). The bookmaker is usually right. Check Elo, "
-                "form and injuries before trusting any edge below. Suggested stakes are set to ₹0."
+    for row in reversed(rows):
+        if row["match"] == match and row["actual_btts"] == "":
+            row["actual_btts"] = "1" if actual_btts else "0"
+            row["closing_btts_yes_odds"] = (
+                closing_btts_yes_odds if closing_btts_yes_odds is not None else ""
             )
+            with path.open("w", newline="", encoding="utf-8") as f:
+                writer = csv.DictWriter(f, fieldnames=fields)
+                writer.writeheader()
+                writer.writerows(rows)
+            return True
+    return False
 
-        rows = []
-        markets = [
-            (f"{p['home_name']} Win (1)", r["p_home"], p["odds_1"], no_vig[0]),
-            ("Draw (X)", r["p_draw"], p["odds_x"], no_vig[1]),
-            (f"{p['away_name']} Win (2)", r["p_away"], p["odds_2"], no_vig[2]),
-        ]
 
-        for label, mod_p, dec_odds, nv in markets:
-            imp_p = 1.0 / dec_odds
-            ev = (mod_p * dec_odds) - 1.0
-            b = dec_odds - 1.0
-            full_kelly = max(0.0, ((b * mod_p) - (1.0 - mod_p)) / b)
-            rec_stake = min(bankroll_inr * full_kelly * kelly_frac, bankroll_inr * MAX_STAKE_PCT)
-            if big_gap:
-                rec_stake = 0.0
-                verdict = "NO BET (model vs market gap)"
-            else:
-                verdict = "POSITIVE EV" if ev > 0.02 else ("FAIR / THIN" if ev > -0.02 else "NEGATIVE EV")
-            rows.append({
-                "Market": label,
-                "1xBet Odds": f"{dec_odds:.2f}",
-                "Implied Prob": f"{imp_p*100:.1f}%",
-                "No-Vig Market": f"{nv*100:.1f}%",
-                "Model Prob": f"{mod_p*100:.1f}%",
-                "Edge (EV)": f"{ev*100:+.1f}%",
-                "Rec. Stake (₹)": f"₹{rec_stake:,.0f}",
-                "Verdict": verdict,
-            })
+def performance_report(csv_path: str) -> dict:
+    """
+    Calculate settled-prediction calibration and hypothetical flat-stake
+    BTTS Yes ROI only where a BTTS Yes price was recorded.
+    """
+    path = Path(csv_path)
+    if not path.exists():
+        raise FileNotFoundError(csv_path)
 
-        st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
-        st.caption("This model is unproven. Treat results as analysis, not advice, and only stake money you can afford to lose.")
+    with path.open("r", newline="", encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+
+    settled = [r for r in rows if r["actual_btts"] in ("0", "1")]
+    if not settled:
+        return {"settled_matches": 0, "message": "No settled predictions yet."}
+
+    probs = np.array([float(r["btts_yes_pct"]) / 100 for r in settled])
+    outcomes = np.array([int(r["actual_btts"]) for r in settled])
+    brier = float(np.mean((probs - outcomes) ** 2))
+
+    priced = [
+        r for r in settled
+        if r["btts_yes_odds"] not in ("", None)
+    ]
+    profit = 0.0
+    for r in priced:
+        odds = float(r["btts_yes_odds"])
+        won = r["actual_btts"] == "1"
+        profit += (odds - 1.0) if won else -1.0
+
+    return {
+        "settled_matches": len(settled),
+        "brier_score_btts_yes": round(brier, 4),
+        "brier_score_interpretation": "Lower is better; 0 is perfect.",
+        "priced_btts_yes_bets": len(priced),
+        "flat_stake_btts_yes_profit_units": round(profit, 2),
+        "flat_stake_btts_yes_roi_pct": (
+            round(profit / len(priced) * 100, 2) if priced else None
+        ),
+        "warning": (
+            "Small samples are unreliable. Track every eligible prediction, "
+            "including NO BET matches, and evaluate on unseen future matches."
+        ),
+    }
+
+
+if __name__ == "__main__":
+    # Example only — replace these xG inputs and odds with researched match data.
+    result = simulate_match(
+        home_xg=1.45,
+        away_xg=1.20,
+        simulations=50_000,
+        rho=-0.13,
+        xg_uncertainty=0.0,
+        random_seed=42,
+    )
+    print("SIMULATION")
+    for key, value in result.items():
+        print(f"{key}: {value}")
+
+    print("\nBTTS VALUE CHECK")
+    print(assess_btts(
+        result,
+        btts_yes_odds=1.90,
+        btts_no_odds=1.95,
+    ))
+
+    context = historical_btts_context(
+        home_team_home_btts=57,
+        away_team_away_btts=57,
+        home_sample=7,
+        away_sample=7,
+        league_btts_rate=None,
+    )
+    print("\nHISTORICAL CONTEXT")
+    print(context)
