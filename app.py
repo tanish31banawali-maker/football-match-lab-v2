@@ -381,33 +381,247 @@ def performance_report(csv_path: str) -> dict:
     }
 
 
-if __name__ == "__main__":
-    # Example only — replace these xG inputs and odds with researched match data.
-    result = simulate_match(
-        home_xg=1.45,
-        away_xg=1.20,
-        simulations=50_000,
-        rho=-0.13,
-        xg_uncertainty=0.0,
-        random_seed=42,
-    )
-    print("SIMULATION")
-    for key, value in result.items():
-        print(f"{key}: {value}")
 
-    print("\nBTTS VALUE CHECK")
-    print(assess_btts(
-        result,
-        btts_yes_odds=1.90,
-        btts_no_odds=1.95,
-    ))
+# ------------------------- STREAMLIT USER INTERFACE -------------------------
 
-    context = historical_btts_context(
-        home_team_home_btts=57,
-        away_team_away_btts=57,
-        home_sample=7,
-        away_sample=7,
-        league_btts_rate=None,
+import streamlit as st
+
+st.set_page_config(
+    page_title="Football Match Lab — BTTS Engine",
+    page_icon="⚽",
+    layout="wide",
+)
+
+st.title("⚽ Football Match Lab — BTTS Value Engine")
+st.caption(
+    "Dixon–Coles score simulation, BTTS Yes/No pricing, historical context "
+    "and prediction tracking."
+)
+
+with st.sidebar:
+    st.header("Simulation settings")
+    simulations = st.selectbox(
+        "Simulation runs",
+        [10_000, 25_000, 50_000, 100_000],
+        index=2,
     )
-    print("\nHISTORICAL CONTEXT")
-    print(context)
+    rho = st.number_input(
+        "Dixon–Coles rho", min_value=-0.50, max_value=0.50,
+        value=-0.13, step=0.01, format="%.2f",
+    )
+    uncertainty = st.number_input(
+        "xG uncertainty (lognormal SD)",
+        min_value=0.0, max_value=0.50, value=0.0,
+        step=0.01, format="%.2f",
+        help="0 disables uncertainty. Use only a value calibrated against historical results.",
+    )
+    min_edge = st.number_input(
+        "Minimum edge (percentage points)", min_value=0.0,
+        max_value=20.0, value=3.0, step=0.5,
+    )
+    min_ev = st.number_input(
+        "Minimum expected value (%)", min_value=0.0,
+        max_value=50.0, value=2.0, step=0.5,
+    )
+
+st.subheader("1. Match inputs")
+c1, c2 = st.columns(2)
+with c1:
+    match_name = st.text_input("Match", placeholder="Home team vs Away team")
+    home_xg = st.number_input(
+        "Home expected goals (xG)", min_value=0.01, max_value=8.0,
+        value=1.45, step=0.05,
+    )
+    home_btts = st.number_input(
+        "Home team's home BTTS rate (%)", min_value=0.0,
+        max_value=100.0, value=57.0, step=1.0,
+    )
+    home_sample = st.number_input(
+        "Home BTTS sample size", min_value=0, max_value=100,
+        value=7, step=1,
+    )
+with c2:
+    kickoff_date = st.date_input("Match date")
+    away_xg = st.number_input(
+        "Away expected goals (xG)", min_value=0.01, max_value=8.0,
+        value=1.20, step=0.05,
+    )
+    away_btts = st.number_input(
+        "Away team's away BTTS rate (%)", min_value=0.0,
+        max_value=100.0, value=57.0, step=1.0,
+    )
+    away_sample = st.number_input(
+        "Away BTTS sample size", min_value=0, max_value=100,
+        value=7, step=1,
+    )
+
+st.subheader("2. Bookmaker odds")
+o1, o2, o3 = st.columns(3)
+with o1:
+    yes_odds_text = st.text_input("BTTS Yes odds", value="1.90")
+with o2:
+    no_odds_text = st.text_input("BTTS No odds", value="1.95")
+with o3:
+    league_btts_text = st.text_input(
+        "League BTTS rate (%) — optional", value=""
+    )
+
+def optional_float(raw, label):
+    raw = raw.strip()
+    if not raw:
+        return None
+    try:
+        value = float(raw)
+    except ValueError:
+        raise ValueError(f"{label} must be a number.")
+    if value <= 1.0 and "odds" in label.lower():
+        raise ValueError(f"{label} must be greater than 1.00.")
+    if "rate" in label.lower() and not 0 <= value <= 100:
+        raise ValueError(f"{label} must be between 0 and 100.")
+    return value
+
+run_clicked = st.button("Run 50,000-style simulation", type="primary")
+if run_clicked:
+    try:
+        yes_odds = optional_float(yes_odds_text, "BTTS Yes odds")
+        no_odds = optional_float(no_odds_text, "BTTS No odds")
+        league_rate = optional_float(league_btts_text, "League BTTS rate")
+
+        result = simulate_match(
+            home_xg=float(home_xg),
+            away_xg=float(away_xg),
+            simulations=int(simulations),
+            rho=float(rho),
+            xg_uncertainty=float(uncertainty),
+            random_seed=42,
+        )
+        context = historical_btts_context(
+            float(home_btts),
+            float(away_btts),
+            int(home_sample),
+            int(away_sample),
+            league_rate,
+        )
+        assessment = assess_btts(
+            result, yes_odds, no_odds,
+            float(min_edge), float(min_ev),
+        )
+        st.session_state["btts_result"] = result
+        st.session_state["btts_context"] = context
+        st.session_state["btts_assessment"] = assessment
+        st.session_state["btts_match"] = match_name.strip() or "Unnamed match"
+        st.session_state["btts_date"] = kickoff_date.isoformat()
+        st.session_state["btts_yes_odds"] = yes_odds
+        st.session_state["btts_no_odds"] = no_odds
+        st.success("Simulation completed.")
+    except Exception as exc:
+        st.error(str(exc))
+
+if "btts_result" in st.session_state:
+    result = st.session_state["btts_result"]
+    context = st.session_state["btts_context"]
+    assessment = st.session_state["btts_assessment"]
+
+    st.divider()
+    st.subheader("3. Simulation results")
+    st.caption(
+        f'{st.session_state["btts_match"]} · '
+        f'{st.session_state["btts_date"]} · '
+        f'{result["simulations"]:,} simulations'
+    )
+
+    metrics = st.columns(4)
+    metrics[0].metric("BTTS Yes", f'{result["btts_yes_pct"]:.2f}%')
+    metrics[1].metric("BTTS No", f'{result["btts_no_pct"]:.2f}%')
+    metrics[2].metric("Over 1.5", f'{result["over_1_5_pct"]:.2f}%')
+    metrics[3].metric("Over 2.5", f'{result["over_2_5_pct"]:.2f}%')
+
+    st.markdown("**1X2 and double chance**")
+    p1, p2, p3 = st.columns(3)
+    p1.metric("Home win", f'{result["home_win_pct"]:.2f}%')
+    p2.metric("Draw", f'{result["draw_pct"]:.2f}%')
+    p3.metric("Away win", f'{result["away_win_pct"]:.2f}%')
+    d1, d2 = st.columns(2)
+    d1.metric("Home or Draw (1X)", f'{result["home_or_draw_pct"]:.2f}%')
+    d2.metric("Away or Draw (X2)", f'{result["away_or_draw_pct"]:.2f}%')
+
+    st.markdown("**BTTS price and value check**")
+    for market_name in ("BTTS Yes", "BTTS No"):
+        item = assessment[market_name]
+        a, b, c, d = st.columns(4)
+        a.metric(f"{market_name} model", f'{item["model_probability_pct"]:.2f}%')
+        b.metric("Fair odds", "—" if item["fair_odds"] is None else f'{item["fair_odds"]:.3f}')
+        c.metric("Edge", "—" if item["edge_percentage_points"] is None else f'{item["edge_percentage_points"]:+.2f} pp')
+        d.metric("Expected value", "—" if item["expected_value_pct"] is None else f'{item["expected_value_pct"]:+.2f}%')
+        st.write(f'**Decision:** {item["decision"]}')
+
+    st.markdown("**Historical home/away BTTS context**")
+    h1, h2, h3 = st.columns(3)
+    h1.metric("Home team's home BTTS", f'{context["home_team_home_btts_pct"]:.1f}%')
+    h2.metric("Away team's away BTTS", f'{context["away_team_away_btts_pct"]:.1f}%')
+    average = context["simple_venue_average_pct"]
+    h3.metric("Simple venue average", "—" if average is None else f"{average:.1f}%")
+    st.caption(context["warning"])
+
+    st.markdown("**Most common simulated scorelines**")
+    st.table(result["top_scorelines"])
+
+    if st.button("Save prediction to CSV"):
+        log_path = "btts_predictions.csv"
+        append_prediction(
+            log_path,
+            st.session_state["btts_match"],
+            st.session_state["btts_date"],
+            result,
+            st.session_state["btts_yes_odds"],
+            st.session_state["btts_no_odds"],
+        )
+        st.success(f"Prediction saved to {log_path}.")
+
+st.divider()
+st.subheader("4. Settle a previous prediction")
+st.caption("Enter the exact match name used when saving the prediction.")
+settle_match = st.text_input("Match name to settle")
+s1, s2 = st.columns(2)
+with s1:
+    actual_btts = st.selectbox(
+        "Actual result", ["Both teams scored (Yes)", "At least one team failed to score (No)"]
+    )
+with s2:
+    closing_odds_text = st.text_input(
+        "Closing BTTS Yes odds (optional)", value=""
+    )
+if st.button("Settle prediction"):
+    try:
+        closing_odds = optional_float(closing_odds_text, "Closing odds")
+        settled = settle_prediction(
+            "btts_predictions.csv",
+            settle_match.strip(),
+            actual_btts == "Both teams scored (Yes)",
+            closing_odds,
+        )
+        if settled:
+            st.success("The most recent unsettled prediction for this match was settled.")
+        else:
+            st.warning("No matching unsettled prediction was found.")
+    except FileNotFoundError:
+        st.warning("No prediction log exists yet. Save a prediction first.")
+    except Exception as exc:
+        st.error(str(exc))
+
+st.subheader("5. Model performance")
+if st.button("Calculate performance report"):
+    try:
+        report = performance_report("btts_predictions.csv")
+        st.json(report)
+    except FileNotFoundError:
+        st.info("No prediction log exists yet.")
+    except Exception as exc:
+        st.error(str(exc))
+
+st.warning(
+    "Important: This is a standalone BTTS Streamlit app, not your original "
+    "full Football Match Lab. It does not include your existing Manual Builder, "
+    "API mode, team research, or other original screens. Streamlit Community "
+    "Cloud's local files may not be permanent; download or back up the CSV log."
+)
